@@ -1,0 +1,10 @@
+{
+  "piVersion": "1.7.0",
+  "thirdPartyPackages": [
+    "npm:pi-web-access@0.48.0",
+    "npm:pi-subagents@0.90.0",
+    "npm:@juicesharp/rpiv-todo@2.15.0",
+    "npm:@juicesharp/rpiv-ask-user-question@2.15.0",
+    "npm:@plannotator/pi-extension@0.29.4"
+  ]
+}
