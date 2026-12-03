@@ -251,13 +251,58 @@ if [[ -x "$SCRIPT_DIR/pi-build-image.sh" ]]; then
   fi
 fi
 
-# 9. Preflight KVM virtualization check (informational; pi itself fails closed if missing)
+# 9. KVM: Gondolin's krun backend needs /dev/kvm, readable and writable, and
+# pi itself refuses to start without it. What Linux can fix is fixed here
+# (the group); what it can't (nested virtualization) is explained.
 if [[ "$(uname -s)" == "Linux" ]]; then
+  me="$(id -un)"
+  is_wsl=0
+  if [[ -e /proc/sys/fs/binfmt_misc/WSLInterop || -n "${WSL_DISTRO_NAME:-}" ]] ||
+    grep -qi microsoft /proc/version 2>/dev/null; then
+    is_wsl=1
+  fi
+  kvm_relogin=0
+
   if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     log "KVM check: /dev/kvm is readable and writable (Gondolin krun ready)."
+  elif [[ ! -e /dev/kvm ]]; then
+    warn "/dev/kvm doesn't exist, so hardware virtualization isn't reachable and pi won't start."
+    if (( is_wsl )); then
+      warn "  WSL: nested virtualization is off. Remove nestedVirtualization=false from"
+      warn "  %UserProfile%\\.wslconfig (or set it to true under [wsl2]), check that"
+      warn "  virtualization is on in the firmware, then run 'wsl --shutdown' in PowerShell."
+      warn "  On a managed machine, a policy can block it: ask IT. Until then: pi-unsafe."
+    else
+      warn "  Turn on virtualization (VT-x/AMD-V) in the firmware and load kvm_intel or kvm_amd."
+    fi
   else
-    warn "/dev/kvm is not readable/writable for $(id -un). Gondolin will refuse to start until fixed:"
-    warn "  sudo usermod -aG kvm \"\$USER\"   # then start a fresh WSL/shell login"
+    kvm_group="$(stat -c %G /dev/kvm)"
+    # `id -nG <user>` reads the group database, so it already shows a group
+    # added since login; `id -nG` alone shows this process's groups.
+    if [[ "$kvm_group" == root ]]; then
+      warn "/dev/kvm belongs to group root, so no group can grant access: check the udev rules."
+    elif id -nG "$me" | tr ' ' '\n' | grep -qx "$kvm_group"; then
+      kvm_relogin=1
+    else
+      log "Adding $me to the $kvm_group group, which owns /dev/kvm (sudo)..."
+      if sudo usermod -aG "$kvm_group" "$me"; then
+        kvm_relogin=1
+      else
+        warn "Couldn't add $me to $kvm_group. Run: sudo usermod -aG $kvm_group \"\$USER\""
+      fi
+    fi
+  fi
+
+  if (( kvm_relogin )); then
+    warn "$me is in the $kvm_group group, but a group only applies to new logins, so"
+    warn "this shell (and herdr, if it's running) still can't open /dev/kvm. Either:"
+    if (( is_wsl )); then
+      warn "  run 'wsl --shutdown' in PowerShell, then open a new terminal, or"
+    else
+      warn "  log out and in again, or"
+    fi
+    warn "  close what runs in herdr and run 'herdr server stop && herdr' from a new terminal."
+    warn "  Until then, 'sg $kvm_group -c pi' runs pi with the group."
   fi
 fi
 

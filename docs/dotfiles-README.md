@@ -45,7 +45,7 @@ scripts/
 ## Install (Fresh WSL2 User)
 
 ### Prerequisites
-1. **Nested virtualization + `/dev/kvm` access** (for Gondolin's hardware-accelerated `krun` backend — no QEMU installation required on Linux x86_64):
+1. **Nested virtualization + `/dev/kvm` access** (for Gondolin's hardware-accelerated `krun` backend — no QEMU installation required on Linux x86_64). `scripts/pi-bootstrap.sh` adds you to the group that owns `/dev/kvm` (one sudo prompt) and says how to restart; if `/dev/kvm` doesn't exist, it says how to turn nested virtualization on. By hand:
    ```bash
    sudo usermod -aG kvm "$USER"
    # Then start a fresh WSL login (if using herdr, restart the server from a
