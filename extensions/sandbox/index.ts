@@ -47,6 +47,7 @@ import {
 	resolveGitHubAuth,
 	resolveHostGitIdentity,
 } from "./policy.ts";
+import { GUEST_BIN_DIR, handleBridgeRequest, isBridgeRequest, loadHostCommands, writeGuestShims } from "./bridge.ts";
 import { protectWorkspace } from "./protect.ts";
 import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
@@ -129,6 +130,8 @@ export default function (pi: ExtensionAPI) {
 	let activeConfigFiles: string[] = [];
 	let activeGhAuthSource: string | null = null;
 	let activeSkillMounts: ReadOnlyHostMount[] = [];
+	let activeHostCommands: string[] = [];
+	let shimDir: string | undefined;
 	// Deny every host tool until the config has loaded.
 	let activeToolPolicy: ToolPolicy = { allow: [], ask: [], deny: [] };
 
@@ -168,6 +171,10 @@ export default function (pi: ExtensionAPI) {
 		);
 		const egress = loadEgressPolicy(process.env, sandboxConfig);
 		activeToolPolicy = loadToolPolicy(sandboxConfig);
+		const hostCommands = loadHostCommands(sandboxConfig);
+		if (hostCommands.skipped.length > 0) {
+			ctx?.ui.notify(`pi-sandbox: host commands not available: ${hostCommands.skipped.join("; ")}`, "warning");
+		}
 		const ghAuth = resolveGitHubAuth(process.env, sandboxConfig);
 		const gitIdentity = resolveHostGitIdentity(realLocalCwd, process.env, sandboxConfig);
 		const skillMounts = buildTrustedSkillMounts(
@@ -195,6 +202,15 @@ export default function (pi: ExtensionAPI) {
 					}
 				: {}),
 			onRequest: async (request: Request) => {
+				// Host-command shims inside the VM: answered here, never sent anywhere.
+				if (isBridgeRequest(request)) {
+					return handleBridgeRequest(request, {
+						commands: hostCommands.commands,
+						guestWorkspace: backend.guestWorkspace,
+						hostWorkspace: realLocalCwd,
+						hostEnv: process.env,
+					});
+				}
 				const verdict = evaluateGitHubRepoAccess(request.url, egress.allowedGitHubRepos);
 				if (!verdict.allowed) {
 					throw new HttpRequestBlockedError(
@@ -207,6 +223,9 @@ export default function (pi: ExtensionAPI) {
 		});
 
 		const guestEnv = buildGuestEnv(process.env, hookEnv, gitIdentity);
+		if (hostCommands.commands.length > 0) {
+			shimDir = writeGuestShims(hostCommands.commands);
+		}
 
 		ctx?.ui.setStatus(
 			"gondolin",
@@ -220,6 +239,7 @@ export default function (pi: ExtensionAPI) {
 		for (const mount of skillMounts) {
 			vfsMounts[mount.guestDir] = new ReadonlyProvider(new RealFSProvider(mount.realHostDir));
 		}
+		if (shimDir) vfsMounts[GUEST_BIN_DIR] = new ReadonlyProvider(new RealFSProvider(shimDir));
 
 		const created = await VM.create({
 			sessionLabel: `pi ${path.basename(realLocalCwd)}`,
@@ -250,6 +270,7 @@ export default function (pi: ExtensionAPI) {
 		activeConfigFiles = sandboxConfig.loadedFiles;
 		activeGhAuthSource = ghAuth?.source ?? null;
 		activeSkillMounts = skillMounts;
+		activeHostCommands = hostCommands.commands.map((c) => c.name);
 
 		pi.events.emit("pi-sandbox:state", currentState());
 		const ghBadge = activeGhAuthSource ? " +gh" : "";
@@ -280,6 +301,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		if (shimDir) fs.rmSync(shimDir, { recursive: true, force: true });
+		shimDir = undefined;
 		const activeVm = vm;
 		vm = undefined;
 		vmStarting = undefined;
@@ -359,6 +382,7 @@ export default function (pi: ExtensionAPI) {
 					`Guest shell: ${shellPath}`,
 					`GitHub auth (host-substituted placeholder): ${activeGhAuthSource ?? "none (configure [github] in ~/.config/pi-sandbox/sandbox.toml or sandbox.local.toml)"}`,
 					`GitHub repo allowlist: ${activeAllowedRepos.length > 0 ? activeAllowedRepos.join(", ") : "(empty — all GitHub repository access denied)"}`,
+					`Host commands (bridge): ${activeHostCommands.join(", ") || "none"}`,
 					`Host tools: allow ${activeToolPolicy.allow.join(", ") || "-"}; ask ${activeToolPolicy.ask.join(", ") || "-"}; deny ${activeToolPolicy.deny.join(", ") || "-"} (everything else denied)`,
 					`Egress policy (${activeEgressSource}): ${activeAllowedHosts.length} allowlisted host(s), internal ranges blocked, synthetic DNS`,
 				].join("\n"),
@@ -432,6 +456,9 @@ export default function (pi: ExtensionAPI) {
 					`Built-in file and shell tools run inside an isolated Gondolin Linux micro-VM (${activeBackend?.vmm ?? "krun"}, image ${activeBackend?.imagePath ?? "alpine-base"}).`,
 					`The project working directory is mounted read-write at ${workspace}, except paths the host runs code from: .git/hooks, .git/config and the .git directory itself, .vscode, .idea, .pi, .claude, .agents, .mcp.json, mise.toml and shell startup files are read-only (writes fail with EACCES). Ask the user to change those; clone other repositories under /tmp, not into the project.`,
 					ghNote,
+					...(activeHostCommands.length > 0
+						? [`These commands run on the host through pi-sandbox, from inside the project only: ${activeHostCommands.join(", ")}. Use them in place of direct alternatives where they exist.`]
+						: []),
 					"Use gh-first GitHub workflows. Repository access is host-enforced for every client; an empty combined allowed_repos denies all GitHub access. GraphQL and repository discovery are blocked; use repository-scoped gh api REST calls.",
 					"Tools other than the built-in file and shell tools run on the host; the sandbox blocks those not allowed in its [tools] policy. A blocked tool stays blocked: do not retry it or work around it.",
 					"Host files outside the project (credential stores such as ~/.ssh, ~/.aws, ~/.config/gh, ~/.pi, macOS ~/Library, and host drives), host environment variables, and non-allowlisted network hosts are unavailable inside the VM.",

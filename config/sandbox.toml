@@ -50,6 +50,18 @@ deny = []
 # ".git/objects" and ".git/refs" for a read-only history (commits then fail).
 protect = []
 
+# [host_commands.<name>]: host binaries the VM may run, for gateways that keep
+# their own credentials and policy on the host (a forge CLI whose token is in
+# the Keychain, say). Each gets a shim at /usr/local/bin/<name> in the guest;
+# calls run on the host in the matching project directory, from inside the
+# project only, with a minimal environment (PATH, HOME, USER, LANG, TMPDIR).
+# Whatever the command can do, the sandboxed agent can do. Example:
+#
+# [host_commands.mytool]
+# path = "~/.local/bin/mytool"
+# subcommands = ["status", "open"]   # optional: allowed first arguments
+# timeout_seconds = 7200             # optional, default 7200
+
 [git]
 # Commit identity inside the VM (defaults to the host's `git config`).
 # user_name = ""

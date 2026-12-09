@@ -23,6 +23,7 @@ import {
 	resolveBackendConfig,
 	resolveGitHubAuth,
 } from "./policy.ts";
+import { loadHostCommands } from "./bridge.ts";
 import { loadToolPolicy } from "./tools.ts";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -175,6 +176,7 @@ try {
 	const sandboxConfig = loadSandboxConfig(process.env);
 	loadEgressPolicy(process.env, sandboxConfig);
 	loadToolPolicy(sandboxConfig);
+	loadHostCommands(sandboxConfig);
 
 	const hasLocalImage = (imageRef) => {
 		try {

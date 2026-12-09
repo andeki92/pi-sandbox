@@ -27,6 +27,8 @@ export interface SandboxFileConfig {
 	workspace: {
 		protect: string[];
 	};
+	/** [host_commands.<name>]: host binaries the guest may run through the bridge (bridge.ts). */
+	hostCommands: Record<string, { path?: string; subcommands?: string[]; timeoutSeconds?: number }>;
 	/** Host-side tools: deny > ask > allow; anything unlisted is denied. Combined across files. */
 	tools: {
 		allow: string[];
@@ -44,7 +46,9 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
 	git: ["user_name", "user_email"],
 	tools: ["allow", "ask", "deny"],
 	workspace: ["protect"],
+	host_commands: [], // a table of commands, checked in mergeTomlIntoConfig
 };
+const HOST_COMMAND_KEYS = ["path", "subcommands", "timeout_seconds"];
 
 function assertKnownKeys(table: TomlTable): void {
 	for (const [section, value] of Object.entries(table)) {
@@ -52,6 +56,7 @@ function assertKnownKeys(table: TomlTable): void {
 		if (!known) {
 			throw new Error(`Unknown section [${section}] in sandbox.toml (known: ${Object.keys(KNOWN_KEYS).join(", ")}).`);
 		}
+		if (section === "host_commands") continue;
 		if (value && typeof value === "object" && !Array.isArray(value)) {
 			for (const key of Object.keys(value)) {
 				if (!known.includes(key)) {
@@ -172,6 +177,30 @@ function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void 
 		if (protect) target.workspace.protect = [...target.workspace.protect, ...protect];
 	}
 
+	const hostCommands = expectTable(table.host_commands, "host_commands");
+	for (const [name, raw] of Object.entries(hostCommands ?? {})) {
+		const spec = expectTable(raw, `host_commands.${name}`);
+		if (!spec) throw new Error(`host_commands.${name} must be a table ([host_commands.${name}]).`);
+		for (const key of Object.keys(spec)) {
+			if (!HOST_COMMAND_KEYS.includes(key)) {
+				throw new Error(`Unknown key host_commands.${name}.${key} in sandbox.toml (known: ${HOST_COMMAND_KEYS.join(", ")}).`);
+			}
+		}
+		const timeout = spec.timeout_seconds;
+		if (timeout !== undefined && typeof timeout !== "number") {
+			throw new Error(`host_commands.${name}.timeout_seconds must be a number.`);
+		}
+		const prev = target.hostCommands[name] ?? {};
+		const cmdPath = expectOptionalString(spec.path, `host_commands.${name}.path`);
+		const subcommands = expectOptionalStringArray(spec.subcommands, `host_commands.${name}.subcommands`);
+		target.hostCommands[name] = {
+			...prev,
+			...(cmdPath !== undefined ? { path: cmdPath } : {}),
+			...(subcommands !== undefined ? { subcommands } : {}),
+			...(timeout !== undefined ? { timeoutSeconds: timeout as number } : {}),
+		};
+	}
+
 	const tools = expectTable(table.tools, "tools");
 	if (tools) {
 		for (const key of ["allow", "ask", "deny"] as const) {
@@ -212,6 +241,7 @@ export function loadSandboxConfig(
 		github: {},
 		git: {},
 		workspace: { protect: [] },
+		hostCommands: {},
 		tools: { allow: [], ask: [], deny: [] },
 		loadedFiles: [],
 	};

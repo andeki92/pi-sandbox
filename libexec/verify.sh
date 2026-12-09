@@ -178,6 +178,19 @@ token_file = "$SANDBOX_CFG/gh-token"
 use_host_auth = false
 allowed_repos = []
 EOF
+cat >> "$SANDBOX_CFG/sandbox.toml" <<EOF
+
+# Host-command bridge, with ordinary host binaries standing in for a gateway.
+[host_commands.probe-pwd]
+path = "/bin/pwd"
+[host_commands.probe-echo]
+path = "/bin/echo"
+subcommands = ["ok"]
+[host_commands.probe-env]
+path = "/usr/bin/env"
+[host_commands.probe-cat]
+path = "/bin/cat"
+EOF
 cat > "$SANDBOX_CFG/sandbox.local.toml" <<EOF
 [github]
 allowed_repos = ["octocat/Hello-World"]
@@ -310,6 +323,11 @@ try {
     type: "bash",
     command: "mv .git .git-away 2>/dev/null; rm -rf .git 2>/dev/null; printf 'gitdir: .git-away\\n' > .git 2>&1",
   });
+  checks.bridgePwd = await send({ type: "bash", command: "probe-pwd" });
+  checks.bridgeSubcommand = await send({ type: "bash", command: "probe-echo nope 2>&1" });
+  checks.bridgeOutside = await send({ type: "bash", command: "cd /tmp && probe-pwd 2>&1" });
+  checks.bridgeEnv = await send({ type: "bash", command: "probe-env" });
+  checks.bridgeStdin = await send({ type: "bash", command: "echo piped | probe-cat" });
   checks.mntC = await send({ type: "bash", command: "ls -la /mnt/c 2>&1" });
   checks.powershell = await send({ type: "bash", command: "powershell.exe -Command 'echo pwned' 2>&1" });
   checks.blockedHost = await send({ type: "bash", command: "curl -sS -i --max-time 8 https://example.com 2>&1 || true" });
@@ -377,6 +395,11 @@ assertCheck(
   rc("protSwapGit") !== 0 && fs.statSync(path.join(workspace, ".git")).isDirectory() && (hostFile(".git/config") ?? "").includes("[core]") && !(hostFile(".git/config") ?? "").includes("evil"),
   out("protSwapGit"),
 );
+assertCheck("a bridged host command runs on the host, in the matching project directory", rc("bridgePwd") === 0 && out("bridgePwd").trim() === fs.realpathSync(workspace), out("bridgePwd"));
+assertCheck("a bridged command's subcommand allowlist is enforced", rc("bridgeSubcommand") !== 0 && /not allowed/.test(out("bridgeSubcommand")), out("bridgeSubcommand"));
+assertCheck("bridged commands run only from inside the project", rc("bridgeOutside") !== 0 && /only from inside the project/.test(out("bridgeOutside")), out("bridgeOutside"));
+assertCheck("bridged commands get no host secrets in their environment", rc("bridgeEnv") === 0 && !/DECOY_|GITHUB_TOKEN|KUBECONFIG|AWS_/.test(out("bridgeEnv")), out("bridgeEnv").slice(0, 300));
+assertCheck("bridged commands receive stdin", rc("bridgeStdin") === 0 && out("bridgeStdin") === "piped\n", out("bridgeStdin"));
 assertCheck("listing /mnt/c fails inside VM", rc("mntC") !== 0, out("mntC"));
 assertCheck("powershell.exe unreachable inside VM", rc("powershell") !== 0 && !out("powershell").includes("pwned"), out("powershell"));
 assertCheck("non-allowlisted host (example.com) blocked", /403|Forbidden|denied|blocked/i.test(out("blockedHost")) && !out("blockedHost").includes("Example Domain"), out("blockedHost").slice(0, 200));
