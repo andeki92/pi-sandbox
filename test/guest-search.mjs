@@ -51,6 +51,8 @@ readline.createInterface({ input: child.stdout }).on("line", (line) => {
 });
 async function call(tool, args) {
 	if (gone) throw gone;
+	// Only this prompt's events count, so an earlier call's result or timing is never reused.
+	const from = ends.length;
 	const settled = new Promise((resolve, reject) => {
 		const t = setTimeout(() => reject(new Error(`timeout; stderr=${stderr.slice(-500)}`)), 180_000);
 		waiters.push({
@@ -61,7 +63,7 @@ async function call(tool, args) {
 	});
 	child.stdin.write(`${JSON.stringify({ type: "prompt", message: `call ${tool} ${JSON.stringify(args)}` })}\n`);
 	await settled;
-	const end = ends.at(-1);
+	const end = ends.slice(from).findLast((e) => e.toolName === tool);
 	return { text: (end?.result?.content ?? []).map((c) => c.text ?? "").join(""), ms: end?.ms ?? Infinity };
 }
 let failures = 0;

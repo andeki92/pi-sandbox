@@ -174,7 +174,9 @@ export async function runGuestRg(
 	const { signal } = options;
 	const separator = options.separator ?? "\n";
 	if (signal?.aborted) throw new Error("Operation aborted");
+	// Aborted when a stop has to give up: the search exec and the kill exec alike.
 	const cutOff = new AbortController();
+	const killCutOff = new AbortController();
 	// sh's own exit status for an exec that cannot run differs (127 in dash, 126 in bash), so test first.
 	const script = 'echo "$$"; [ -x "$0" ] || exit 127; exec "$0" "$@"';
 	const proc = vm.exec(["/bin/sh", "-c", script, options.rgPath ?? GUEST_RG_PATH, ...args], {
@@ -200,7 +202,7 @@ export async function runGuestRg(
 		killSent = true;
 		if (!pid) return cutOff.abort();
 		// A non-zero kill means rg is already gone or cannot be signalled; either way stop waiting.
-		vm.exec(["/bin/sh", "-c", 'kill "$1"', "sh", pid], { env: options.env }).then(
+		vm.exec(["/bin/sh", "-c", 'kill "$1"', "sh", pid], { env: options.env, signal: killCutOff.signal }).then(
 			(result) => result.exitCode !== 0 && cutOff.abort(),
 			() => cutOff.abort(),
 		);
@@ -208,7 +210,10 @@ export async function runGuestRg(
 	const requestStop = () => {
 		if (stopRequested) return;
 		stopRequested = true;
-		deadline = setTimeout(() => cutOff.abort(), options.stopGraceMs ?? STOP_GRACE_MS);
+		deadline = setTimeout(() => {
+			cutOff.abort();
+			killCutOff.abort();
+		}, options.stopGraceMs ?? STOP_GRACE_MS);
 		sendKill();
 	};
 	signal?.addEventListener("abort", requestStop, { once: true });
@@ -303,7 +308,8 @@ function normalizeGrepGlob(glob: string): string {
  * executeGuestGrep applies it to what rg returns instead.
  */
 export function rgGrepArgs(params: GrepToolInput, target: string, insideGitRepo = true): string[] {
-	const args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden", "--glob", "!.git"];
+	// --crlf: "$" matches before a CRLF too, as the file walk this replaced did.
+	const args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden", "--crlf", "--glob", "!.git"];
 	if (!insideGitRepo) args.push("--no-require-git");
 	if (params.ignoreCase) args.push("--ignore-case");
 	if (params.literal) args.push("--fixed-strings");
@@ -396,6 +402,7 @@ export function createRgGrepCollector(options: {
 			if (matchLimitReached && !(inWindow && lineNumber < trailingContextEnd)) done = true;
 			return !done;
 		},
+		hasMatches: () => matchCount > 0,
 		result(): TextToolResult<GrepToolDetails> {
 			if (matchCount === 0) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
 			const truncation = truncateHead(outputLines.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
@@ -437,7 +444,7 @@ export async function executeGuestGrep(
 	try {
 		isDirectory = (await vm.fs.stat(searchPath, { signal })).isDirectory();
 	} catch {
-		throw new Error(`Path not found: ${searchPath}`);
+		throw new Error(signal?.aborted ? "Operation aborted" : `Path not found: ${searchPath}`);
 	}
 	const glob = params.glob ? normalizeGrepGlob(params.glob) : undefined;
 	// rg skips --glob for a file named on its command line, so a searched file is matched by name here.
@@ -456,11 +463,8 @@ export async function executeGuestGrep(
 			}
 			return path.posix.basename(rgPath);
 		},
-		// rg matches a glob against the path relative to the search root, or the name of a searched file.
-		include:
-			glob && !glob.startsWith("!")
-				? (displayPath) => matchesToolGlob(displayPath, path.posix.join(searchPath, displayPath), glob, false)
-				: undefined,
+		// A searched file was matched against the glob above; a directory's files are matched here.
+		include: isDirectory && glob && !glob.startsWith("!") ? (displayPath) => matchesGrepGlob(displayPath, glob) : undefined,
 	});
 	const cwd = isDirectory ? searchPath : path.posix.dirname(searchPath);
 	// rg roots --glob at its own cwd, so a directory search runs inside it and searches ".".
@@ -470,10 +474,17 @@ export async function executeGuestGrep(
 		{ cwd, env: g.guestEnv, signal, rgPath: g.rgPath },
 		collector.onLine,
 	);
-	if (!run.stopped && run.exitCode !== 0 && run.exitCode !== 1) {
+	const failed = !run.stopped && run.exitCode !== 0 && run.exitCode !== 1;
+	// rg exits 2 for any file it could not read, even with matches from the rest: keep those.
+	if (failed && !collector.hasMatches()) {
 		throw new Error(run.stderr.trim() || `ripgrep exited with code ${run.exitCode}`);
 	}
-	return collector.result();
+	const result = collector.result();
+	if (failed) {
+		const reason = run.stderr.trim().split("\n")[0];
+		result.content[0].text += `\n\n[Some files could not be searched${reason ? `: ${reason}` : ""}]`;
+	}
+	return result;
 }
 
 /**
@@ -495,11 +506,24 @@ function matchesToolGlob(relativePath: string, absolutePath: string, effective: 
 			: relativePath
 		: path.posix.basename(relativePath);
 	if (ignoreCase) candidate = candidate.toLowerCase();
+	return globMatches(candidate, effective);
+}
+
+/**
+ * Whether a file matches an including grep glob, as rg --glob decides: a leading "/"
+ * or any other "/" anchors it at the search root, otherwise it matches the file name.
+ */
+function matchesGrepGlob(relativePath: string, glob: string): boolean {
+	if (glob.startsWith("/")) return globMatches(relativePath, glob.slice(1));
+	return globMatches(glob.includes("/") ? relativePath : path.posix.basename(relativePath), glob);
+}
+
+function globMatches(candidate: string, pattern: string): boolean {
 	// path.matchesGlob never lets a wildcard match a leading dot, and has no option to;
-	// fd's does. A private-use stand-in for each segment's leading dot, on both sides,
-	// keeps literal dots matching and lets wildcards match dotfiles.
+	// fd's and rg's do. A private-use stand-in for each segment's leading dot, on both
+	// sides, keeps literal dots matching and lets wildcards match dotfiles.
 	const hideDots = (value: string) => value.replace(/(^|\/)\./g, "$1\uE000");
-	return path.posix.matchesGlob(hideDots(candidate), hideDots(effective));
+	return path.posix.matchesGlob(hideDots(candidate), hideDots(pattern));
 }
 
 /** rg globs leaving out what Pi asks a custom find to ignore ("**\/node_modules/**" → "!node_modules"). */

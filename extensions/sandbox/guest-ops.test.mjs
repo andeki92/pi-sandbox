@@ -35,10 +35,13 @@ test.after(() => {
 	for (const child of children) child.kill("SIGKILL");
 });
 
-function localVm({ kill } = {}) {
+function localVm({ kill, rgExit } = {}) {
 	const kills = [];
-	return {
+	const rgPaths = [];
+	const vm = {
 		kills,
+		rgPaths,
+		killCutOff: false,
 		fs: {
 			stat: (p) => fs.promises.stat(p),
 			access: (p) => fs.promises.access(p),
@@ -47,7 +50,20 @@ function localVm({ kill } = {}) {
 			if (argv[0] === "/bin/sh" && argv[2] === 'kill "$1"') {
 				kills.push(argv[4]);
 				if (kill === "fail") return Promise.resolve({ exitCode: 1 });
-				if (kill === "hang") return new Promise(() => {});
+				if (kill === "hang") {
+					return new Promise((_, reject) =>
+						opts.signal?.addEventListener("abort", () => {
+							vm.killCutOff = true;
+							reject(new Error("exec aborted"));
+						}),
+					);
+				}
+			}
+			// The runner asks for the image's rg; this machine's stands in for it.
+			const runsRg = argv[0] === "/bin/sh" && argv[2].includes('exec "$0"');
+			if (runsRg) {
+				rgPaths.push(argv[3]);
+				if (argv[3] === GUEST_RG_PATH) argv = [...argv.slice(0, 3), HOST_RG, ...argv.slice(4)];
 			}
 			const child = spawn(argv[0], argv.slice(1), { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
 			children.add(child);
@@ -63,12 +79,16 @@ function localVm({ kill } = {}) {
 				wake?.();
 			};
 			child.stdout.on("data", push("stdout")).on("end", end);
-			child.stderr.on("data", push("stderr")).on("end", end);
+			child.stderr.on("data", push("stderr")).on("end", () => {
+				// A forced exit stands in for a file rg could not read, with the message rg gives.
+				if (runsRg && rgExit !== undefined) push("stderr")(Buffer.from("rg: ./locked: Permission denied\n"));
+				end();
+			});
 			const done = new Promise((resolve, reject) => {
 				child.on("error", reject);
 				child.on("close", (code, signal) => {
 					children.delete(child);
-					resolve({ exitCode: code ?? 128, signal });
+					resolve({ exitCode: runsRg && rgExit !== undefined ? rgExit : (code ?? 128), signal });
 				});
 				opts.signal?.addEventListener("abort", () => {
 					open = 0;
@@ -89,6 +109,7 @@ function localVm({ kill } = {}) {
 			};
 		},
 	};
+	return vm;
 }
 
 function workspace() {
@@ -108,7 +129,7 @@ function workspace() {
 	return { dir, write };
 }
 
-function guest(dir, { env = { PATH: GUEST_PATH }, rgPath = HOST_RG, vm = localVm() } = {}) {
+function guest(dir, { env = { PATH: GUEST_PATH }, rgPath, vm = localVm() } = {}) {
 	return {
 		vm,
 		rgPath,
@@ -206,6 +227,8 @@ test("stopping early and aborting both kill rg in the guest", async () => {
 		await assert.rejects(runGuestRg(vm, blocked, { ...opts, signal: abort.signal, stopGraceMs: 300 }, () => true), /Operation aborted/);
 		assert.equal(vm.kills.length, 1, kill);
 		assert.ok(Date.now() - started < 5_000, kill);
+		// The deadline lets go of the kill exec too, not only of the search.
+		if (kill === "hang") assert.equal(vm.killCutOff, true);
 	}
 });
 
@@ -243,6 +266,8 @@ test("the image's ripgrep runs by absolute path, never a same-name host-command 
 	fs.writeFileSync(path.join(shims, "rg"), "#!/bin/sh\necho SHIM\n", { mode: 0o755 });
 	const g = guest(dir, { env: { PATH: `${shims}:${GUEST_PATH}` } });
 	assert.match(text(await executeGuestGrep(g, { pattern: "enum ProposalKind" })), /src\/app\.ts:2:/);
+	// No override: the runner itself asks for the image's rg by its absolute path.
+	assert.deepEqual(g.vm.rgPaths, [GUEST_RG_PATH]);
 });
 
 test("an including grep glob never brings back gitignored files or .git", async () => {
@@ -257,6 +282,42 @@ test("an including grep glob never brings back gitignored files or .git", async 
 	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "*.ts" })), "app.ts:2: enum ProposalKind {}");
 	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "!*.ts" })), "No matches found");
 	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "!*.md" })), "app.ts:2: enum ProposalKind {}");
+	// ...and only once, so an absolute glob that names it still finds it.
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: `${dir}/src/*.ts` })), "app.ts:2: enum ProposalKind {}");
+});
+
+test("a grep glob with a leading slash is anchored at the search root, as in rg", async () => {
+	const { dir } = workspace();
+	const g = guest(dir);
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", glob: "/src/*.ts" })), "src/app.ts:2: enum ProposalKind {}");
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", glob: "/*.ts" })), "No matches found");
+});
+
+test("grep matches at the end of a line in CRLF and LF files alike", async () => {
+	const { dir, write } = workspace();
+	write("crlf.txt", "needle\r\nother\r\n");
+	write("lf.txt", "needle\nother\n");
+	const out = text(await executeGuestGrep(guest(dir), { pattern: "needle$" }));
+	assert.deepEqual(out.split("\n").sort(), ["crlf.txt:1: needle", "lf.txt:1: needle"]);
+});
+
+test("a file rg cannot read keeps the matches from the rest, and says so", async () => {
+	const { dir } = workspace();
+	const partial = await executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "enum ProposalKind {}", literal: true });
+	assert.equal(text(partial), "src/app.ts:2: enum ProposalKind {}\n\n[Some files could not be searched: rg: ./locked: Permission denied]");
+	// With nothing found, the error is the result.
+	await assert.rejects(executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "absent" }), /Permission denied/);
+});
+
+test("grep cancelled while it checks the search path says so, not that the path is missing", async () => {
+	const { dir } = workspace();
+	const controller = new AbortController();
+	const vm = localVm();
+	vm.fs.stat = async () => {
+		controller.abort();
+		throw new Error("file stat aborted");
+	};
+	await assert.rejects(executeGuestGrep(guest(dir, { vm }), { pattern: "x" }, controller.signal), /Operation aborted/);
 });
 
 test("grep keeps a directory whose name starts with two dots", async () => {

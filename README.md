@@ -33,6 +33,8 @@ Needs Node.js ≥ 22.19, `git`, `curl`, and for the guest image `e2fsprogs`, `lz
 
 Linux needs read-write `/dev/kvm`; the bootstrap adds you to its group.
 
+`pi-sandbox verify` runs the unit tests, which need ripgrep (`rg`) on your machine's `PATH`, not only in the guest image.
+
 ```bash
 git clone https://github.com/andeki92/pi-sandbox ~/.pi/agent/git/github.com/andeki92/pi-sandbox
 ~/.pi/agent/git/github.com/andeki92/pi-sandbox/bin/pi-sandbox bootstrap
