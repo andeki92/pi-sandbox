@@ -50,6 +50,9 @@ function setup({ unreleased = "- a change\n" } = {}) {
 	g("config", "fetch.prune", "true");
 	g("config", "fetch.pruneTags", "true");
 	g("remote", "add", "origin", "https://github.com/acme/pi-sandbox.git");
+	// The per-remote keys win over fetch.*, so set those too.
+	g("config", "remote.origin.prune", "true");
+	g("config", "remote.origin.pruneTags", "true");
 	g("config", `url.${remote}.insteadOf`, "https://github.com/acme/pi-sandbox.git");
 	const pkg = { name: "pi-sandbox", version: "0.2.0" };
 	fs.writeFileSync(path.join(work, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
@@ -273,6 +276,56 @@ test("a publish whose release step failed resumes with the release only", () => 
 		assert.equal(resumed.code, 0, resumed.out);
 		assert.match(resumed.out, /creating the release only/);
 		refused(t.release(["publish", "0.3.0"]), /already published/);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a remote that can't be queried refuses, never reads as \"tag absent\"", () => {
+	const t = setup();
+	try {
+		t.prepared();
+		t.g("config", `url.${path.join(t.tmp, "missing.git")}.insteadOf`, "https://github.com/acme/pi-sandbox.git");
+		t.g("config", "--unset", `url.${t.remote}.insteadOf`);
+		for (const cmd of ["check", "tag", "publish"]) {
+			refused(t.release([cmd, "0.3.0"]), /fetch|origin|repository/i);
+		}
+		assert.equal(t.g("tag", "--list", "v0.3.0"), "", "nothing tagged");
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("check refuses a version whose tag is already on origin, even when it isn't local", () => {
+	const t = setup();
+	try {
+		t.prepared();
+		// Someone else published v0.3.0 from another clone; it isn't local here.
+		const other = path.join(t.tmp, "other");
+		sh(t.tmp, "git", ["clone", "-q", t.remote, other]);
+		sh(other, "git", ["-c", "user.name=o", "-c", "user.email=o@example.invalid", "-c", "tag.gpgsign=false", "tag", "-a", "v0.3.0", "-m", "x"]);
+		sh(other, "git", ["push", "-q", "origin", "v0.3.0"]);
+		assert.equal(t.g("tag", "--list", "v0.3.0"), "", "not local before the run");
+		refused(t.release(["check", "0.3.0"]), /already exists on origin/);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a failed release step can be resumed even after main has moved on", () => {
+	const t = setup();
+	try {
+		const sha = t.prepared();
+		assert.equal(t.release(["tag", "0.3.0"]).code, 0);
+		t.state({ ...t.green(sha), releaseFails: true });
+		assert.notEqual(t.release(["publish", "0.3.0"]).code, 0);
+		// Another change lands on main before the retry.
+		t.g("commit", "-q", "--allow-empty", "-m", "later change");
+		t.g("push", "-q", "origin", "main");
+		t.state(t.green(t.g("rev-parse", "HEAD")));
+		const resumed = t.release(["publish", "0.3.0"]);
+		assert.equal(resumed.code, 0, resumed.out);
+		assert.match(resumed.out, /creating the release only/);
 	} finally {
 		t.cleanup();
 	}

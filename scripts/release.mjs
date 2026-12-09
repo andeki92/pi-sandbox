@@ -79,8 +79,16 @@ function assertCleanMainUpToDate() {
 	if (git("status", "--porcelain")) refuse("The working tree has uncommitted changes.");
 	const branch = git("rev-parse", "--abbrev-ref", "HEAD");
 	if (branch !== "main") refuse(`Releases come from main; this is "${branch}".`);
-	// Never prune here: with fetch.pruneTags set, a fetch deletes the tag "tag" just made.
-	git("-c", "fetch.prune=false", "-c", "fetch.pruneTags=false", "fetch", "--quiet", "--tags", "origin");
+	// One fetch answers every "is it on origin?" question: origin's tags are mirrored
+	// under refs/remotes/origin/tags/, and a fetch that fails refuses here, so no gate
+	// can read an unreachable remote as "absent". --no-prune(-tags) on the command
+	// line beats fetch.* and remote.origin.* config, which would otherwise delete
+	// the local tag that "tag" just made.
+	git(
+		"fetch", "--quiet", "--no-prune", "--no-prune-tags", "--tags", "origin",
+		"+refs/heads/main:refs/remotes/origin/main",
+		"+refs/tags/*:refs/remotes/origin/tags/*",
+	);
 	const head = git("rev-parse", "HEAD");
 	const remote = git("rev-parse", "origin/main");
 	if (head !== remote) refuse(`main (${head.slice(0, 7)}) is not origin/main (${remote.slice(0, 7)}): pull or push first.`);
@@ -132,11 +140,14 @@ function assertVersionReady(version, releasing) {
 	if (section === undefined) refuse(`CHANGELOG.md has no "## [${version}] - YYYY-MM-DD" section.`);
 	if (!section) refuse(`CHANGELOG.md's ${version} section is empty.`);
 }
+/** The tag object id of `tag` on origin, or "" if origin has none. Valid after assertCleanMainUpToDate's fetch. */
+function remoteTagObject(tag) {
+	const r = run("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/tags/${tag}`]);
+	return r.status === 0 ? r.stdout.trim() : "";
+}
 function assertTagFree(slug, tag) {
+	if (remoteTagObject(tag)) refuse(`${tag} already exists on origin; published tags can't be moved.`);
 	if (git("tag", "--list", tag)) refuse(`${tag} already exists locally.`);
-	if (run("git", ["ls-remote", "--exit-code", "--tags", "origin", `refs/tags/${tag}`]).status === 0) {
-		refuse(`${tag} already exists on origin; published tags can't be moved.`);
-	}
 }
 function runVerify() {
 	log(`Running ${VERIFY} (boots a real VM)...`);
@@ -201,16 +212,18 @@ function publish(version) {
 	const sha = assertCleanMainUpToDate();
 	if (!git("tag", "--list", t)) refuse(`${t} doesn't exist locally: run "tag ${version}" first.`);
 	if (git("cat-file", "-t", t) !== "tag") refuse(`${t} is a lightweight tag; releases use annotated tags.`);
-	const target = git("rev-list", "-n", "1", t);
-	if (target !== sha) refuse(`${t} points at ${target.slice(0, 7)}, not origin/main (${sha.slice(0, 7)}).`);
 	const slug = repoSlug();
-	const remoteTag = run("git", ["ls-remote", "--tags", "origin", `refs/tags/${t}`]).stdout.trim().split(/\s+/)[0];
+	const remoteTag = remoteTagObject(t);
 	if (remoteTag) {
 		// Resume a publish whose release step failed: same tag object, no release yet.
 		if (remoteTag !== git("rev-parse", t)) refuse(`${t} on origin is a different tag object than the local one.`);
 		if (run(GH, ["release", "view", t, "--repo", slug]).status === 0) refuse(`${t} is already published.`);
 		log(`${t} is already on origin without a release; creating the release only.`);
 	} else {
+		// The first push: the tag must be the tip of origin/main. A resume can't
+		// require that, since main may have moved on since the tag went out.
+		const target = git("rev-list", "-n", "1", t);
+		if (target !== sha) refuse(`${t} points at ${target.slice(0, 7)}, not origin/main (${sha.slice(0, 7)}).`);
 		assertVersionReady(version, t);
 		assertCiGreen(slug, sha);
 		git("push", "--quiet", "origin", `refs/tags/${t}`);
