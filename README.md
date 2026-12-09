@@ -12,7 +12,7 @@ Runs on Linux x86_64 and WSL2 (KVM) and on Apple Silicon Macs (Hypervisor.framew
 
 ## How it works
 
-Pi itself stays on the host: your terminal, provider logins, sessions and extensions. The `sandbox` extension re-registers Pi's built-in `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` tools and `!` commands under the same names. Each call then executes in the VM instead, with the project mounted at `/workspace`. Everything else goes through one gate:
+Pi itself stays on the host: your terminal, provider logins, sessions and extensions. The `sandbox` extension re-registers Pi's built-in `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` tools and `!` commands under the same names. Each call then executes in the VM instead, with the project mounted at `/workspace`. `grep` and `find` run ripgrep from `/usr/bin/rg` in the guest image, so they honour `.gitignore` as on the host. The `pi-sandbox` image provides it; a custom image needs it at that path. Everything else goes through one gate:
 
 | Layer | What it enforces |
 |---|---|
@@ -32,6 +32,8 @@ Needs Node.js ≥ 22.19, `git`, `curl`, and for the guest image `e2fsprogs`, `lz
 - **Debian/Ubuntu:** `apt install e2fsprogs lz4 cpio`.
 
 Linux needs read-write `/dev/kvm`; the bootstrap adds you to its group.
+
+`pi-sandbox verify` runs the unit tests, which need ripgrep (`rg`) on your machine's `PATH`, not only in the guest image.
 
 ```bash
 git clone https://github.com/andeki92/pi-sandbox ~/.pi/agent/git/github.com/andeki92/pi-sandbox
@@ -143,6 +145,8 @@ For full process isolation (extensions, MCP, hooks), run Pi entirely inside a VM
 At the end of each session, `extensions/usage-insights` appends one metadata-only event to `${XDG_STATE_HOME:-~/.local/state}/pi/usage.jsonl` (mode 0600). The event records models, token counts, cost, tool call counts, extension and skill names, and whether the sandbox was active. It never records prompts, outputs, file contents, commands or paths. `pi-sandbox usage` summarises it.
 
 ## Development
+
+`npm test` needs ripgrep (`rg`) on `PATH`: the guest search tests run it in place of the image's.
 
 ```bash
 npm ci && npm test && npm run typecheck
