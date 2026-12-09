@@ -27,74 +27,77 @@ function isHostDrivePath(resolved: string): boolean {
 	return ["/mnt", "/Volumes"].some((root) => resolved === root || resolved.startsWith(`${root}/`));
 }
 
-export function assertSafeWorkspaceDir(
-	localCwd: string,
-	homeDir: string = os.homedir(),
-): void {
+/**
+ * Host paths that hold credentials, relative to $HOME. Never mounted into the
+ * VM: a workspace or skill directory may not be one of them, sit inside one, or
+ * contain one.
+ */
+export const CREDENTIAL_PATHS: readonly string[] = [
+	".ssh",
+	".gnupg",
+	".kube",
+	".oci",
+	".aws",
+	".azure",
+	".config/gcloud",
+	".docker",
+	".config/gh",
+	".config/glab-cli",
+	".config/pi-sandbox", // its own gh-token
+	".config/sandbox-gh-token", // the same, from the old layout
+	".netrc",
+	".git-credentials",
+	".npmrc",
+	".pypirc",
+	".cargo/credentials.toml",
+	".password-store",
+	".local/share/keyrings",
+	".pi", // Pi's auth.json and sessions (skill dirs under ~/.pi/agent are allowed, see below)
+	"Library", // macOS: Keychains, browser cookies, every app's private data
+];
+
+/** The first credential path the directory overlaps, in either direction. */
+function overlappingCredentialPath(dir: string, home: string): string | undefined {
+	return CREDENTIAL_PATHS.map((p) => path.join(home, p)).find(
+		(cred) => isInsideHostPath(dir, cred) || isInsideHostPath(cred, dir),
+	);
+}
+
+export function assertSafeWorkspaceDir(localCwd: string, homeDir: string = os.homedir()): void {
 	const resolvedCwd = path.resolve(localCwd);
 	const resolvedHome = path.resolve(homeDir);
 
 	if (resolvedCwd === "/" || resolvedCwd === resolvedHome) {
 		throw new Error(
-			`Refusing to mount "${resolvedCwd}" into the Gondolin sandbox because it would expose host credentials (~/.kube, ~/.oci, ~/.ssh, ~/.pi). cd into a project directory first.`,
+			`Refusing to mount "${resolvedCwd}" into the sandbox: it holds host credentials. cd into a project directory first.`,
 		);
 	}
-
 	if (isHostDrivePath(resolvedCwd)) {
-		throw new Error(
-			`Refusing to mount Windows/host drive path "${resolvedCwd}" into the Gondolin sandbox.`,
-		);
+		throw new Error(`Refusing to mount host drive path "${resolvedCwd}" into the sandbox.`);
 	}
-
-	const sensitiveDirs = [
-		path.join(resolvedHome, ".kube"),
-		path.join(resolvedHome, ".oci"),
-		path.join(resolvedHome, ".ssh"),
-		path.join(resolvedHome, ".pi"),
-		// macOS: Keychains, browser cookies, and every app's private data.
-		path.join(resolvedHome, "Library"),
-	];
-
-	for (const sensitive of sensitiveDirs) {
-		if (isInsideHostPath(resolvedCwd, sensitive) || isInsideHostPath(sensitive, resolvedCwd)) {
-			throw new Error(
-				`Refusing to mount "${resolvedCwd}" into the Gondolin sandbox because it overlaps sensitive credential path "${sensitive}".`,
-			);
-		}
+	const cred = overlappingCredentialPath(resolvedCwd, resolvedHome);
+	if (cred) {
+		throw new Error(`Refusing to mount "${resolvedCwd}" into the sandbox: it overlaps the credential path "${cred}".`);
 	}
 }
 
 /**
- * Checks whether a trusted skill directory is safe to expose read-only inside
- * the VM (never mounts /, $HOME, /mnt, ~/.kube, ~/.oci, ~/.ssh, or ~/.pi/agent root).
+ * Whether a trusted skill directory may be mounted read-only into the VM: not
+ * /, $HOME, a host drive, or anything overlapping a credential path, except
+ * package and skill directories under ~/.pi/agent (never ~/.pi/agent itself,
+ * which holds auth.json and sessions).
  */
-export function isSafeReadOnlySkillDir(
-	skillDir: string,
-	homeDir: string = os.homedir(),
-): boolean {
+export function isSafeReadOnlySkillDir(skillDir: string, homeDir: string = os.homedir()): boolean {
 	const resolved = path.resolve(skillDir);
 	const resolvedHome = path.resolve(homeDir);
 	if (resolved === "/" || resolved === resolvedHome) return false;
 	if (isHostDrivePath(resolved)) return false;
 
-	const forbiddenExactOrSub = [
-		path.join(resolvedHome, ".kube"),
-		path.join(resolvedHome, ".oci"),
-		path.join(resolvedHome, ".ssh"),
-		path.join(resolvedHome, "Library"),
-	];
-	for (const dir of forbiddenExactOrSub) {
-		if (isInsideHostPath(dir, resolved) || isInsideHostPath(resolved, dir)) return false;
+	const piAgentRoot = path.join(resolvedHome, ".pi", "agent");
+	if (isInsideHostPath(piAgentRoot, resolved) && resolved !== piAgentRoot) {
+		return !["auth.json", "sessions"].some((p) => isInsideHostPath(path.join(piAgentRoot, p), resolved));
 	}
-
-	// Allow skill subdirectories under ~/.pi/agent/skills/... or ~/.pi/agent/npm/...,
-	// but NEVER ~/.pi or ~/.pi/agent root (which contain auth.json and sessions).
-	const piRoot = path.join(resolvedHome, ".pi");
-	const piAgentRoot = path.join(piRoot, "agent");
-	if (resolved === piRoot || resolved === piAgentRoot) return false;
-	if (isInsideHostPath(resolved, piAgentRoot)) return false;
-
-	return true;
+	return overlappingCredentialPath(resolved, resolvedHome) === undefined;
 }
 
 /**

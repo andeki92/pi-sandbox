@@ -261,6 +261,9 @@ test("buildTrustedSkillMounts mounts external skill dirs read-only and refuses s
 		assert.equal(isSafeReadOnlySkillDir("/", fakeHome), false);
 		assert.equal(isSafeReadOnlySkillDir(path.join(fakeHome, "Library", "Application Support"), fakeHome), false);
 		assert.equal(isSafeReadOnlySkillDir("/Volumes/External/skills", fakeHome), false);
+		assert.equal(isSafeReadOnlySkillDir(path.join(fakeHome, ".aws"), fakeHome), false);
+		assert.equal(isSafeReadOnlySkillDir(path.join(fakeHome, ".config"), fakeHome), false);
+		assert.equal(isSafeReadOnlySkillDir(path.join(fakeHome, ".pi", "agent", "git", "github.com", "o", "r", "skills", "s"), fakeHome), true);
 
 		const mounts = buildTrustedSkillMounts(
 			[
@@ -294,6 +297,13 @@ test("assertSafeWorkspaceDir refuses /, HOME, /mnt/c, and credential dirs", () =
 	assert.throws(() => assertSafeWorkspaceDir("/Users/dev/Library", "/Users/dev"));
 	assert.throws(() => assertSafeWorkspaceDir("/Users/dev/Library/Keychains", "/Users/dev"));
 	assert.doesNotThrow(() => assertSafeWorkspaceDir("/Users/dev/projects/app", "/Users/dev"));
+	// One credential list: cloud, forge, registry and signing credentials, and pi-sandbox's own token.
+	for (const dir of [".aws", ".azure", ".config/gcloud", ".config/gh", ".config/glab-cli", ".config/pi-sandbox", ".gnupg", ".docker", ".password-store", ".netrc", ".git-credentials", ".npmrc", ".cargo/credentials.toml"]) {
+		assert.throws(() => assertSafeWorkspaceDir(`/home/dev/${dir}`, "/home/dev"), /credential/, dir);
+	}
+	// A parent that contains one (here ~/.config holds gh's token) is refused too.
+	assert.throws(() => assertSafeWorkspaceDir("/home/dev/.config", "/home/dev"), /\.config\/gh|credential/);
+	assert.doesNotThrow(() => assertSafeWorkspaceDir("/home/dev/.config/nvim", "/home/dev"));
 	assert.doesNotThrow(() => assertSafeWorkspaceDir("/home/dev/projects/app", "/home/dev"));
 });
 

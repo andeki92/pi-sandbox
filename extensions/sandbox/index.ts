@@ -434,7 +434,7 @@ export default function (pi: ExtensionAPI) {
 					ghNote,
 					"Use gh-first GitHub workflows. Repository access is host-enforced for every client; an empty combined allowed_repos denies all GitHub access. GraphQL and repository discovery are blocked; use repository-scoped gh api REST calls.",
 					"Tools other than the built-in file and shell tools run on the host; the sandbox blocks those not allowed in its [tools] policy. A blocked tool stays blocked: do not retry it or work around it.",
-					"Host files outside the project (~/.kube, ~/.oci, ~/.ssh, ~/.pi, ~/Library, /mnt/c, /Volumes), host environment variables, and non-allowlisted network hosts are unavailable inside the VM.",
+					"Host files outside the project (credential stores such as ~/.ssh, ~/.aws, ~/.config/gh, ~/.pi, macOS ~/Library, and host drives), host environment variables, and non-allowlisted network hosts are unavailable inside the VM.",
 				].join("\n"),
 			};
 		}
