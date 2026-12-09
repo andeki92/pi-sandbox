@@ -136,7 +136,7 @@ const GREP_MAX_LINE_LENGTH = 500;
 
 /** What grep and find say when the image has no rg (the alpine-base fallback has none). */
 export const RG_MISSING_MESSAGE =
-	"ripgrep (rg) is not in the guest image, so grep and find cannot run in the sandbox. Run `pi-sandbox build-image`, or search with bash meanwhile.";
+	"ripgrep is not at /usr/bin/rg in the guest image, so grep and find cannot run in the sandbox. Run `pi-sandbox build-image --force` (a custom image needs ripgrep at /usr/bin/rg), or search with bash meanwhile.";
 
 /**
  * The image's ripgrep, by absolute path: a [host_commands.rg] shim in /usr/local/bin
@@ -498,7 +498,9 @@ export async function executeGuestGrep(
 		{ cwd, env: g.guestEnv, signal, rgPath: g.rgPath },
 		collector.onLine,
 	);
-	const failed = !run.stopped && run.exitCode !== 0 && run.exitCode !== 1;
+	// Exit 2 is rg's own: a file it could not read, even if it was stopped at the limit too.
+	// Any other code after a stop comes from the kill.
+	const failed = run.stopped ? run.exitCode === 2 : run.exitCode !== 0 && run.exitCode !== 1;
 	// rg exits 2 for any file it could not read, even with matches from the rest: keep those.
 	if (failed && !collector.hasMatches()) {
 		throw new Error(run.stderr.trim() || `ripgrep exited with code ${run.exitCode}`);

@@ -36,7 +36,7 @@ test.after(() => {
 	for (const child of children) child.kill("SIGKILL");
 });
 
-function localVm({ kill, rgExit } = {}) {
+function localVm({ kill, rgExit, onRgStart } = {}) {
 	const kills = [];
 	const rgPaths = [];
 	const vm = {
@@ -65,6 +65,7 @@ function localVm({ kill, rgExit } = {}) {
 			if (runsRg) {
 				rgPaths.push(argv[3]);
 				if (argv[3] === GUEST_RG_PATH) argv = [...argv.slice(0, 3), HOST_RG, ...argv.slice(4)];
+				queueMicrotask(() => onRgStart?.());
 			}
 			const child = spawn(argv[0], argv.slice(1), { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
 			children.add(child);
@@ -341,6 +342,12 @@ test("a file rg cannot read keeps the matches from the rest, and says so", async
 	const { dir } = workspace();
 	const partial = await executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "enum ProposalKind {}", literal: true });
 	assert.equal(text(partial), "src/app.ts:2: enum ProposalKind {}\n\n[Some files could not be searched: rg: ./locked: Permission denied]");
+	// A read error is kept when grep also stops at its limit.
+	const both = text(await executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "ProposalKind", limit: 1 }));
+	assert.equal(
+		both,
+		"src/app.ts:2: enum ProposalKind {}\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]\n\n[Some files could not be searched: rg: ./locked: Permission denied]",
+	);
 	// With nothing found, the error is the result.
 	await assert.rejects(executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "absent" }), /Permission denied/);
 });
@@ -436,6 +443,11 @@ test("find stops rg when its call is aborted", async () => {
 	const controller = new AbortController();
 	controller.abort();
 	await assert.rejects(guestFindOps(guest(dir), controller.signal).glob("*", dir, { ignore: [], limit: 10 }), /Operation aborted/);
+	// Cancelled once rg is listing, the signal reaches the runner, which kills rg.
+	const later = new AbortController();
+	const vm = localVm({ onRgStart: () => later.abort() });
+	await assert.rejects(guestFindOps(guest(dir, { vm }), later.signal).glob("*", dir, { ignore: [], limit: 10 }), /Operation aborted/);
+	assert.equal(vm.kills.length, 1);
 	// A file as the search root never reaches rg, so it checks the signal itself.
 	const file = path.join(dir, "src/app.ts");
 	await assert.rejects(guestFindOps(guest(dir), controller.signal).glob("*", file, { ignore: [], limit: 10 }), /Operation aborted/);
