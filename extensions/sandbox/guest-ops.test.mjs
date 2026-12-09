@@ -300,21 +300,32 @@ test("find leaves out gitignored files, even ones its pattern matches", async ()
 	assert.deepEqual((await run({ pattern: "*" })).split("\n").sort(), [".github/ci.yml", ".gitignore", "src/Readme.MD", "src/app.ts"]);
 	assert.equal(await run({ pattern: "*", path: "src", limit: 1 }).then((o) => o.split("\n\n")[1]), "[1 results limit reached]");
 	// A file as the search root never reaches rg, whose shell would exit 127 on the chdir.
-	await assert.doesNotReject(run({ pattern: "app.ts", path: "src/app.ts" }));
+	assert.equal(await run({ pattern: "app.ts", path: "src/app.ts" }), "app.ts");
+});
+
+test("find prints paths relative to the search root when Pi resolves it on the host", async () => {
+	const { dir } = workspace();
+	// Pi resolves the search path against the session's host directory, not the guest's.
+	const hostCwd = "/host/project";
+	const g = { ...guest(dir), localCwd: hostCwd, realLocalCwd: hostCwd };
+	const find = createFindToolDefinition(dir, { operations: guestFindOps(g) });
+	const run = async (params) => text(await find.execute("id", params, undefined, undefined, { cwd: hostCwd }));
+	assert.equal(await run({ pattern: "*.ts" }), "src/app.ts");
+	assert.equal(await run({ pattern: "*.ts", path: "src" }), "app.ts");
 });
 
 test("find honours .gitignore outside a git repository too", async () => {
 	const { dir } = workspace();
 	fs.rmSync(path.join(dir, ".git"), { recursive: true });
 	const results = await guestFindOps(guest(dir)).glob("*.ts", dir, { ignore: [], limit: 10 });
-	assert.deepEqual(results, [path.join(dir, "src/app.ts")]);
+	assert.deepEqual(results, ["src/app.ts"]);
 });
 
 test("find keeps a file name with a newline in it whole", async () => {
 	const { dir, write } = workspace();
 	write("src/a\nphantom.ts", "x\n");
 	const results = await guestFindOps(guest(dir)).glob("*.ts", path.join(dir, "src"), { ignore: [], limit: 10 });
-	assert.deepEqual(results.sort(), [path.join(dir, "src/a\nphantom.ts"), path.join(dir, "src/app.ts")]);
+	assert.deepEqual(results.sort(), ["a\nphantom.ts", "app.ts"]);
 });
 
 test("find stops rg when its call is aborted", async () => {

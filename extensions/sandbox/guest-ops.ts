@@ -524,10 +524,12 @@ export function guestFindOps(
 	return {
 		exists: (filePath) => exists(toGuestPath(localCwd, guestWorkspace, filePath, realLocalCwd, skillMounts)),
 		glob: async (pattern, cwd, options) => {
+			// Pi resolves `cwd` against the session's host directory and relativizes absolute
+			// results against it, so results are relative to the root: guest paths would not be.
 			const root = toGuestPath(localCwd, guestWorkspace, cwd, realLocalCwd, skillMounts);
 			if (!(await vm.fs.stat(root)).isDirectory()) {
 				const name = path.posix.basename(root);
-				return matchesFindPattern(name, root, pattern) ? [root] : [];
+				return matchesFindPattern(name, root, pattern) ? [name] : [];
 			}
 			const args = ["--no-config", "--files", "--null", "--hidden", "--color=never", "--glob", "!.git", ...rgIgnoreGlobs(options.ignore)];
 			// Like Pi's host find, honour .gitignore outside a git repository too.
@@ -540,7 +542,7 @@ export function guestFindOps(
 				const relativePath = record.replace(/^(?:\.\/)+/, "");
 				if (!relativePath) return true;
 				const absolutePath = path.posix.join(root, relativePath);
-				if (matchesFindPattern(relativePath, absolutePath, pattern)) results.push(absolutePath);
+				if (matchesFindPattern(relativePath, absolutePath, pattern)) results.push(relativePath);
 				return results.length < options.limit;
 			});
 			if (!run.stopped && run.exitCode !== 0 && run.exitCode !== 1 && results.length === 0) {
