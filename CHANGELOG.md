@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-09
+
 - Add a `release` skill and `scripts/release.mjs`, with tests: releases come only from a green, verified `main`, and published tags are never moved.
 - Run `pi-sandbox verify` in CI against a real VM on Linux.
 - Guest `grep` and `find` run the image's ripgrep instead of walking every file through the VM's file API. They honour `.gitignore` as Pi's host tools do and skip `.git`, so a search no longer reads gitignored trees such as worktrees or build output (#6). Guest `grep`, like the host's, searches `node_modules` when `.gitignore` does not exclude it, which the old walk always skipped; `find` still leaves `node_modules` out, as Pi asks of every custom find.
