@@ -218,6 +218,24 @@ export async function runGuestRg(
 	};
 	signal?.addEventListener("abort", requestStop, { once: true });
 
+	// A callback that throws stops rg like one that returns false; its error is rethrown
+	// once rg is gone, so a failed call never leaves the search running in the guest.
+	let recordError: unknown;
+	let hasRecordError = false;
+	const deliver = (record: string) => {
+		let more: boolean;
+		try {
+			more = onRecord(record);
+		} catch (error) {
+			recordError = error;
+			hasRecordError = true;
+			more = false;
+		}
+		if (!more) {
+			stopped = true;
+			requestStop();
+		}
+	};
 	const feed = (text: string) => {
 		let start = 0;
 		for (let end = text.indexOf(separator); end >= 0 && !stopRequested; end = text.indexOf(separator, start)) {
@@ -225,10 +243,7 @@ export async function runGuestRg(
 			const record = fragments.join("");
 			fragments = [];
 			start = end + 1;
-			if (!onRecord(record)) {
-				stopped = true;
-				requestStop();
-			}
+			deliver(record);
 		}
 		if (!stopRequested && start < text.length) fragments.push(text.slice(start));
 	};
@@ -261,12 +276,13 @@ export async function runGuestRg(
 			}
 			fragments.push(decoder.decode());
 			const last = fragments.join("");
-			if (last && pid !== undefined && !stopRequested && !onRecord(last)) stopped = true;
+			if (last && pid !== undefined && !stopRequested) deliver(last);
 			exitCode = (await proc).exitCode;
 		} catch (error) {
 			if (!stopRequested) throw error;
 			exitCode = 0;
 		}
+		if (hasRecordError) throw recordError;
 		if (signal?.aborted) throw new Error("Operation aborted");
 		if (exitCode === 127 && !stopRequested) throw new Error(RG_MISSING_MESSAGE);
 		return { exitCode, stderr, stopped };
@@ -459,7 +475,8 @@ export async function executeGuestGrep(
 		const matches = matchesToolGlob(path.posix.basename(searchPath), searchPath, excluding ? glob.slice(1) : glob, false);
 		if (matches === excluding) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
 	}
-	const limit = Math.max(1, Math.floor(params.limit ?? DEFAULT_GREP_LIMIT));
+	// Capped so limit + 1 stays an integer String() writes in digits, which rg's --max-count needs.
+	const limit = Math.min(Math.max(1, Math.floor(params.limit ?? DEFAULT_GREP_LIMIT)), Number.MAX_SAFE_INTEGER - 1);
 	const collector = createRgGrepCollector({
 		limit,
 		context: grepContext(params),
@@ -578,7 +595,9 @@ export function guestFindOps(
 				if (matchesFindPattern(relativePath, absolutePath, pattern)) results.push(relativePath);
 				return results.length < options.limit;
 			});
-			if (!run.stopped && run.exitCode !== 0 && run.exitCode !== 1 && results.length === 0) {
+			// Pi's find has no way to mark a listing incomplete, so an rg error (a directory it
+			// could not enter) fails the call rather than passing part of the tree off as all of it.
+			if (!run.stopped && run.exitCode !== 0 && run.exitCode !== 1) {
 				throw new Error(run.stderr.trim() || `ripgrep exited with code ${run.exitCode}`);
 			}
 			return results;

@@ -171,6 +171,25 @@ test("rg stops reading a file one match past the limit", () => {
 	assert.deepEqual(args.slice(args.indexOf("--max-count"), args.indexOf("--max-count") + 2), ["--max-count", "3"]);
 });
 
+test("a huge grep limit still gives rg a --max-count it accepts", async () => {
+	const { dir } = workspace();
+	assert.equal(text(await executeGuestGrep(guest(dir), { pattern: "enum ProposalKind {}", literal: true, limit: 1e21 })), "src/app.ts:2: enum ProposalKind {}");
+});
+
+test("a callback that throws stops rg first, then fails with its own error", async () => {
+	const { dir, write } = workspace();
+	write("big.txt", "line\n".repeat(20_000));
+	const vm = localVm();
+	const boom = new Error("pattern is too long");
+	await assert.rejects(
+		runGuestRg(vm, ["--no-filename", ".", "big.txt"], { cwd: dir, env: { PATH: GUEST_PATH } }, () => {
+			throw boom;
+		}),
+		(error) => error === boom,
+	);
+	assert.equal(vm.kills.length, 1);
+});
+
 test("grep stops at the limit and says so", async () => {
 	const { dir, write } = workspace();
 	write("many.txt", "hit\n".repeat(50));
@@ -390,6 +409,12 @@ test("find prints paths relative to the search root when Pi resolves it on the h
 	const run = async (params) => text(await find.execute("id", params, undefined, undefined, { cwd: hostCwd }));
 	assert.equal(await run({ pattern: "*.ts" }), "src/app.ts");
 	assert.equal(await run({ pattern: "*.ts", path: "src" }), "app.ts");
+});
+
+test("a find rg could not finish fails, rather than passing part of the tree off as all of it", async () => {
+	const { dir } = workspace();
+	const ops = guestFindOps(guest(dir, { vm: localVm({ rgExit: 2 }) }));
+	await assert.rejects(ops.glob("*", dir, { ignore: [], limit: 10 }), /Permission denied/);
 });
 
 test("find honours .gitignore outside a git repository too", async () => {
