@@ -96,8 +96,9 @@ function assertCleanMainUpToDate() {
 }
 
 // --- CHANGELOG ------------------------------------------------------------------
-function changelogSection(version) {
-	const text = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
+/** The CHANGELOG section for `version`, from the working tree or, given a ref, from that commit. */
+function changelogSection(version, ref) {
+	const text = ref ? git("show", `${ref}:CHANGELOG.md`) : fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
 	const heading = new RegExp(`^## \\[${version.replace(/\./g, "\\.")}\\] - \\d{4}-\\d{2}-\\d{2}$`, "m");
 	const m = heading.exec(text);
 	if (!m) return undefined;
@@ -109,23 +110,28 @@ function changelogSection(version) {
 // --- gates ----------------------------------------------------------------------
 function requiredChecks(slug) {
 	const rules = JSON.parse(gh("api", `repos/${slug}/rules/branches/main`));
-	const contexts = rules
+	// Each required check is a name plus, usually, the app that must report it.
+	const checks = rules
 		.filter((r) => r.type === "required_status_checks")
 		.flatMap((r) => r.parameters?.required_status_checks ?? [])
-		.map((c) => c.context);
-	if (contexts.length === 0) refuse("main has no required status checks in its rulesets; refusing to release unchecked code.");
-	return [...new Set(contexts)];
+		.map((c) => ({ context: c.context, app: c.integration_id }));
+	if (checks.length === 0) refuse("main has no required status checks in its rulesets; refusing to release unchecked code.");
+	const seen = new Set();
+	return checks.filter((c) => !seen.has(`${c.context}@${c.app}`) && seen.add(`${c.context}@${c.app}`));
 }
 function assertCiGreen(slug, sha) {
 	const required = requiredChecks(slug);
 	const runs = JSON.parse(gh("api", `repos/${slug}/commits/${sha}/check-runs?per_page=100`)).check_runs ?? [];
-	for (const name of required) {
-		const latest = runs.filter((r) => r.name === name).sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)))[0];
+	for (const { context: name, app } of required) {
+		// A same-named run from another app doesn't satisfy a check the ruleset ties to an app.
+		const latest = runs
+			.filter((r) => r.name === name && (app === undefined || r.app?.id === app))
+			.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)))[0];
 		if (!latest) refuse(`CI check "${name}" has not run on ${sha.slice(0, 7)}.`);
 		if (latest.status !== "completed") refuse(`CI check "${name}" is still ${latest.status} on ${sha.slice(0, 7)}.`);
 		if (latest.conclusion !== "success") refuse(`CI check "${name}" is ${latest.conclusion} on ${sha.slice(0, 7)}.`);
 	}
-	log(`CI green on ${sha.slice(0, 7)}: ${required.join(", ")}`);
+	log(`CI green on ${sha.slice(0, 7)}: ${required.map((c) => c.context).join(", ")}`);
 }
 /** `releasing`: the tag being published, which already exists and isn't "a previous release". */
 function assertVersionReady(version, releasing) {
@@ -213,11 +219,20 @@ function publish(version) {
 	if (!git("tag", "--list", t)) refuse(`${t} doesn't exist locally: run "tag ${version}" first.`);
 	if (git("cat-file", "-t", t) !== "tag") refuse(`${t} is a lightweight tag; releases use annotated tags.`);
 	const slug = repoSlug();
+	// Notes come from the tagged commit (on a resume, main's CHANGELOG may have
+	// moved on); each branch checks them before its first irreversible step.
+	const notesFromTag = () => {
+		const section = changelogSection(version, t);
+		if (!section) refuse(`${t}'s CHANGELOG.md has no non-empty ${version} section.`);
+		return section;
+	};
+	let section;
 	const remoteTag = remoteTagObject(t);
 	if (remoteTag) {
 		// Resume a publish whose release step failed: same tag object, no release yet.
 		if (remoteTag !== git("rev-parse", t)) refuse(`${t} on origin is a different tag object than the local one.`);
 		if (run(GH, ["release", "view", t, "--repo", slug]).status === 0) refuse(`${t} is already published.`);
+		section = notesFromTag();
 		log(`${t} is already on origin without a release; creating the release only.`);
 	} else {
 		// The first push: the tag must be the tip of origin/main. A resume can't
@@ -226,10 +241,11 @@ function publish(version) {
 		if (target !== sha) refuse(`${t} points at ${target.slice(0, 7)}, not origin/main (${sha.slice(0, 7)}).`);
 		assertVersionReady(version, t);
 		assertCiGreen(slug, sha);
+		section = notesFromTag();
 		git("push", "--quiet", "origin", `refs/tags/${t}`);
 	}
 	const notes = path.join(fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "release-")), "notes.md");
-	fs.writeFileSync(notes, `${changelogSection(version)}\n`);
+	fs.writeFileSync(notes, `${section}\n`);
 	gh("release", "create", t, "--repo", slug, "--title", `pi-sandbox ${version}`, "--notes-file", notes, "--verify-tag");
 	log(`Published ${t}. Consumers pinning a ref (PI_SANDBOX_REF) can now move to ${t}.`);
 }

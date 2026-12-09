@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "release.mjs");
 const REQUIRED = ["test (ubuntu-latest)", "test (macos-latest)"];
+const ACTIONS_APP = 15368;
 
 const FAKE_GH = `#!/usr/bin/env node
 const fs = require("node:fs");
@@ -17,13 +18,15 @@ const state = JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, "utf8"));
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GH_STATE + ".log", JSON.stringify(args) + "\\n");
 if (args[0] === "api" && args[1].endsWith("/rules/branches/main")) {
-  console.log(JSON.stringify(state.requiredChecks.length ? [{ type: "required_status_checks", parameters: { required_status_checks: state.requiredChecks.map((context) => ({ context })) } }] : [{ type: "deletion" }]));
+  console.log(JSON.stringify(state.requiredChecks.length ? [{ type: "required_status_checks", parameters: { required_status_checks: state.requiredChecks.map((c) => (typeof c === "string" ? { context: c } : c)) } }] : [{ type: "deletion" }]));
 } else if (args[0] === "api" && args[1].includes("/check-runs")) {
   console.log(JSON.stringify({ check_runs: state.runs }));
 } else if (args[0] === "release" && args[1] === "view") {
   process.exit(state.released ? 0 : 1);
 } else if (args[0] === "release" && args[1] === "create") {
   if (state.releaseFails) { console.error("boom"); process.exit(1); }
+  const notes = args[args.indexOf("--notes-file") + 1];
+  state.notes = fs.readFileSync(notes, "utf8");
   state.released = true;
   fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(state));
 } else { console.error("unexpected gh " + args.join(" ")); process.exit(9); }
@@ -69,8 +72,8 @@ function setup({ unreleased = "- a change\n" } = {}) {
 	const statePath = path.join(tmp, "gh-state.json");
 	const state = (s) => fs.writeFileSync(statePath, JSON.stringify(s));
 	const green = (sha) => ({
-		requiredChecks: REQUIRED,
-		runs: REQUIRED.map((name) => ({ name, status: "completed", conclusion: "success", head_sha: sha, started_at: "2026-12-09T10:00:00Z" })),
+		requiredChecks: REQUIRED.map((context) => ({ context, integration_id: ACTIONS_APP })),
+		runs: REQUIRED.map((name) => ({ name, status: "completed", conclusion: "success", head_sha: sha, started_at: "2026-12-09T10:00:00Z", app: { id: ACTIONS_APP } })),
 	});
 	state(green(""));
 
@@ -326,6 +329,49 @@ test("a failed release step can be resumed even after main has moved on", () => 
 		const resumed = t.release(["publish", "0.3.0"]);
 		assert.equal(resumed.code, 0, resumed.out);
 		assert.match(resumed.out, /creating the release only/);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a required check only counts from the app the ruleset names", () => {
+	const t = setup();
+	try {
+		const sha = t.prepared();
+		const base = t.green(sha);
+		// The required app failed; a newer same-named success came from another app.
+		const failed = { ...base.runs[0], conclusion: "failure" };
+		const impostor = { ...base.runs[0], app: { id: 999 }, started_at: "2026-12-09T11:00:00Z" };
+		t.state({ ...base, runs: [failed, impostor, base.runs[1]] });
+		refused(t.release(["check", "0.3.0"]), /test \(ubuntu-latest\)" is failure/);
+		// Only the impostor ran: the required app's check is missing.
+		t.state({ ...base, runs: [impostor, base.runs[1]] });
+		refused(t.release(["check", "0.3.0"]), /has not run/);
+		// A ruleset that names no app still matches by name.
+		t.state({ ...base, requiredChecks: REQUIRED, runs: [impostor, base.runs[1]] });
+		assert.equal(t.release(["check", "0.3.0"]).code, 0);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a resumed release takes its notes from the tagged commit, not from main", () => {
+	const t = setup();
+	try {
+		const sha = t.prepared();
+		assert.equal(t.release(["tag", "0.3.0"]).code, 0);
+		t.state({ ...t.green(sha), releaseFails: true });
+		assert.notEqual(t.release(["publish", "0.3.0"]).code, 0);
+		// main rewrites the CHANGELOG before the retry, dropping the 0.3.0 heading.
+		fs.writeFileSync(path.join(t.work, "CHANGELOG.md"), "# Changelog\n\n## Unreleased\n\n- newer\n");
+		t.g("commit", "-qam", "rewrite changelog");
+		t.g("push", "-q", "origin", "main");
+		t.state(t.green(t.g("rev-parse", "HEAD")));
+		const resumed = t.release(["publish", "0.3.0"]);
+		assert.equal(resumed.code, 0, resumed.out);
+		const notes = JSON.parse(fs.readFileSync(path.join(t.tmp, "gh-state.json"), "utf8")).notes;
+		assert.match(notes, /- a change/);
+		assert.doesNotMatch(notes, /undefined|newer/);
 	} finally {
 		t.cleanup();
 	}
