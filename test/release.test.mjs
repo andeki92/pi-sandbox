@@ -533,17 +533,20 @@ test("publish names the tag's destination, so a push mapping can't rename it", (
 	}
 });
 
-test("publish refuses when origin pushes somewhere other than where it fetches", () => {
-	for (const how of ["pushurl", "pushInsteadOf"]) {
+test("every command refuses when origin pushes somewhere other than where it fetches", () => {
+	for (const how of ["pushurl", "pushInsteadOf", "second url"]) {
 		const t = setup();
 		try {
 			t.prepared();
 			const elsewhere = path.join(t.tmp, "elsewhere.git");
 			sh(t.tmp, "git", ["init", "-q", "--bare", elsewhere]);
 			if (how === "pushurl") t.g("config", "remote.origin.pushurl", elsewhere);
-			else t.g("config", `url.${elsewhere}.pushInsteadOf`, "https://github.com/acme/pi-sandbox.git");
-			assert.equal(t.release(["tag", "0.3.0"]).code, 0);
-			refused(t.release(["publish", "0.3.0"]), /pushes to .* not where it fetches/);
+			else if (how === "pushInsteadOf") t.g("config", `url.${elsewhere}.pushInsteadOf`, "https://github.com/acme/pi-sandbox.git");
+			// Fetch reads only the first URL; a push goes to every one.
+			else t.g("config", "--add", "remote.origin.url", elsewhere);
+			refused(t.release(["tag", "0.3.0"]), /pushes to .* not where it fetches|has 2 URLs/);
+			refused(t.release(["publish", "0.3.0"]), /pushes to .* not where it fetches|has 2 URLs/);
+			assert.equal(t.g("tag", "--list", "v0.3.0"), "", `${how}: no local tag`);
 			for (const repo of [t.remote, elsewhere]) {
 				assert.equal(sh(t.tmp, "git", ["--git-dir", repo, "tag", "--list", "v0.3.0"]), "", `${how}: no tag in ${repo}`);
 			}

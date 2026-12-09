@@ -75,15 +75,19 @@ function repoSlug() {
 	if (!m) refuse(`origin (${url}) is not a GitHub repository.`);
 	return m[1];
 }
-/** The gates read origin's fetch URL; refuse if a push would go anywhere else (pushurl, pushInsteadOf). */
+/** The gates read origin's one fetch URL; refuse if a push would go anywhere else (extra URLs, pushurl, pushInsteadOf). */
 function assertPushGoesToOrigin() {
 	const fetchUrls = git("remote", "get-url", "--all", "origin").split("\n");
 	const pushUrls = git("remote", "get-url", "--push", "--all", "origin").split("\n");
+	// A fetch reads only the first URL but a push goes to every one, so exactly one.
+	if (fetchUrls.length !== 1) refuse(`origin has ${fetchUrls.length} URLs: the gates read the first, a push would go to all of them.`);
 	const same = pushUrls.length === fetchUrls.length && pushUrls.every((u, i) => u === fetchUrls[i]);
 	if (!same) refuse(`origin pushes to ${pushUrls.join(", ")}, not where it fetches (${fetchUrls.join(", ")}).`);
 }
 
 function assertCleanMainUpToDate() {
+	// Every command checks the destination first, so a bad setup stops before verify.
+	assertPushGoesToOrigin();
 	if (git("status", "--porcelain")) refuse("The working tree has uncommitted changes.");
 	const branch = git("rev-parse", "--abbrev-ref", "HEAD");
 	if (branch !== "main") refuse(`Releases come from main; this is "${branch}".`);
@@ -263,7 +267,6 @@ function publish(version) {
 		assertVersionReady(version, t);
 		assertCiGreen(slug, sha);
 		section = notesFromTag();
-		assertPushGoesToOrigin();
 		// Only this tag: push.followTags would also publish any other unpublished
 		// annotated tag reachable from it, and published tags can never be removed.
 		// The explicit destination keeps a remote.origin.push mapping from renaming it.
