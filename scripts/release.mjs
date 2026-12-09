@@ -75,6 +75,14 @@ function repoSlug() {
 	if (!m) refuse(`origin (${url}) is not a GitHub repository.`);
 	return m[1];
 }
+/** The gates read origin's fetch URL; refuse if a push would go anywhere else (pushurl, pushInsteadOf). */
+function assertPushGoesToOrigin() {
+	const fetchUrls = git("remote", "get-url", "--all", "origin").split("\n");
+	const pushUrls = git("remote", "get-url", "--push", "--all", "origin").split("\n");
+	const same = pushUrls.length === fetchUrls.length && pushUrls.every((u, i) => u === fetchUrls[i]);
+	if (!same) refuse(`origin pushes to ${pushUrls.join(", ")}, not where it fetches (${fetchUrls.join(", ")}).`);
+}
+
 function assertCleanMainUpToDate() {
 	if (git("status", "--porcelain")) refuse("The working tree has uncommitted changes.");
 	const branch = git("rev-parse", "--abbrev-ref", "HEAD");
@@ -255,6 +263,7 @@ function publish(version) {
 		assertVersionReady(version, t);
 		assertCiGreen(slug, sha);
 		section = notesFromTag();
+		assertPushGoesToOrigin();
 		// Only this tag: push.followTags would also publish any other unpublished
 		// annotated tag reachable from it, and published tags can never be removed.
 		// The explicit destination keeps a remote.origin.push mapping from renaming it.
