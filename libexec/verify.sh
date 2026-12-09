@@ -450,7 +450,7 @@ GS_CFG="$WORK_TMP/search-cfg"
 mkdir -p "$GS_CFG"
 printf '[host_commands.rg]\npath = "/bin/echo"\n' > "$GS_CFG/sandbox.toml"
 GS_RC=0
-GS_OUT="$(cd "$SEARCH_WS" && PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG_DIR="$GS_CFG" \
+GS_OUT="$(cd "$SEARCH_WS" && PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG="$GS_CFG/sandbox.toml" PI_SANDBOX_CONFIG_DIR="$GS_CFG" \
   PI_USAGE_LOG_PATH="$WORK_TMP/usage-search.jsonl" \
   node "$ROOT/test/guest-search.mjs" "$(command -v pi)" "$SEARCH_WS" 2>&1)" || GS_RC=$?
 printf '%s\n' "$GS_OUT"

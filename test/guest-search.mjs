@@ -21,12 +21,17 @@ const child = spawn(piBin, ["--mode", "rpc", "--no-session", "-e", fixture, "--m
 });
 let stderr = "";
 child.stderr.on("data", (d) => (stderr += d));
-// A launcher that cannot start fails the pending call, which reports it.
-child.on("error", (error) => {
-	for (const w of waiters.splice(0)) w.reject(error);
-});
 
 const waiters = [];
+// A launcher that cannot start, or a Pi that exits, fails the pending call and every later one.
+let gone;
+const fail = (error) => {
+	gone ??= error;
+	for (const w of waiters.splice(0)) w.reject(gone);
+};
+child.on("error", fail);
+child.stdin.on("error", fail);
+child.on("close", (code, signal) => fail(new Error(`pi exited (${signal ?? code}); stderr=${stderr.slice(-500)}`)));
 const starts = new Map();
 const ends = [];
 readline.createInterface({ input: child.stdout }).on("line", (line) => {
@@ -36,11 +41,16 @@ readline.createInterface({ input: child.stdout }).on("line", (line) => {
 	} catch {
 		return;
 	}
-	if (msg.type === "tool_execution_start") starts.set(msg.toolCallId, Date.now());
-	if (msg.type === "tool_execution_end") ends.push({ ...msg, ms: Date.now() - (starts.get(msg.toolCallId) ?? Date.now()) });
+	if (msg.type === "tool_execution_start") starts.set(msg.toolCallId, performance.now());
+	// A call without its start event is not timed: Infinity fails the bound.
+	if (msg.type === "tool_execution_end") {
+		const start = starts.get(msg.toolCallId);
+		ends.push({ ...msg, ms: start === undefined ? Infinity : performance.now() - start });
+	}
 	for (const w of [...waiters]) if (w.match(msg)) (waiters.splice(waiters.indexOf(w), 1), w.resolve(msg));
 });
 async function call(tool, args) {
+	if (gone) throw gone;
 	const settled = new Promise((resolve, reject) => {
 		const t = setTimeout(() => reject(new Error(`timeout; stderr=${stderr.slice(-500)}`)), 180_000);
 		waiters.push({

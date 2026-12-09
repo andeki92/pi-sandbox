@@ -144,13 +144,18 @@ export const RG_MISSING_MESSAGE =
  */
 export const GUEST_RG_PATH = "/usr/bin/rg";
 
+/** How long a stop waits for rg to be killed before it lets go of the exec anyway. */
+export const STOP_GRACE_MS = 5_000;
+
 /**
  * Run rg in the guest and hand each stdout record to `onRecord` until it returns false.
  *
  * Aborting a Gondolin exec only drops it on the host, and the guest process stays
  * blocked on its output. So the shell prints rg's pid first (exec keeps it), and an
  * early stop or an abort kills rg in the guest, then reads what is left until it exits.
- * When the kill cannot be sent or fails, the exec is cut off so the caller never waits.
+ * The kill is the guest shell's builtin, so no [host_commands.kill] shim can take it.
+ * When the kill fails or rg has not gone within `stopGraceMs`, the exec is cut off so
+ * the caller never waits on the guest.
  */
 export async function runGuestRg(
 	vm: VM,
@@ -162,6 +167,7 @@ export async function runGuestRg(
 		rgPath?: string;
 		/** What ends each stdout record: a newline, or NUL for `--null` output. */
 		separator?: "\n" | "\0";
+		stopGraceMs?: number;
 	},
 	onRecord: (record: string) => boolean,
 ): Promise<{ exitCode: number; stderr: string; stopped: boolean }> {
@@ -178,27 +184,47 @@ export async function runGuestRg(
 	});
 
 	let pid: string | undefined;
+	let pidLine = "";
 	let stopRequested = false;
 	let killSent = false;
 	let stopped = false;
 	let stderr = "";
-	let pending = "";
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	// The unfinished record, kept as pieces so a long one is not rescanned on every chunk.
+	let fragments: string[] = [];
 	const decoder = new TextDecoder();
 	const sendKill = () => {
 		if (killSent || pid === undefined) return;
 		killSent = true;
 		if (!pid) return cutOff.abort();
 		// A non-zero kill means rg is already gone or cannot be signalled; either way stop waiting.
-		vm.exec(["kill", pid], { env: options.env }).then(
+		vm.exec(["/bin/sh", "-c", 'kill "$1"', "sh", pid], { env: options.env }).then(
 			(result) => result.exitCode !== 0 && cutOff.abort(),
 			() => cutOff.abort(),
 		);
 	};
 	const requestStop = () => {
+		if (stopRequested) return;
 		stopRequested = true;
+		deadline = setTimeout(() => cutOff.abort(), options.stopGraceMs ?? STOP_GRACE_MS);
 		sendKill();
 	};
 	signal?.addEventListener("abort", requestStop, { once: true });
+
+	const feed = (text: string) => {
+		let start = 0;
+		for (let end = text.indexOf(separator); end >= 0 && !stopRequested; end = text.indexOf(separator, start)) {
+			fragments.push(text.slice(start, end));
+			const record = fragments.join("");
+			fragments = [];
+			start = end + 1;
+			if (!onRecord(record)) {
+				stopped = true;
+				requestStop();
+			}
+		}
+		if (!stopRequested && start < text.length) fragments.push(text.slice(start));
+	};
 
 	try {
 		let exitCode: number;
@@ -209,31 +235,26 @@ export async function runGuestRg(
 					continue;
 				}
 				if (killSent) continue;
-				pending += decoder.decode(chunk.data, { stream: true });
+				let text = decoder.decode(chunk.data, { stream: true });
 				if (pid === undefined) {
-					const newline = pending.indexOf("\n");
-					if (newline < 0) continue;
-					const line = pending.slice(0, newline).trim();
+					const newline = text.indexOf("\n");
+					if (newline < 0) {
+						pidLine += text;
+						continue;
+					}
+					const line = (pidLine + text.slice(0, newline)).trim();
 					pid = /^\d+$/.test(line) ? line : "";
-					pending = pending.slice(newline + 1);
+					text = text.slice(newline + 1);
 					if (stopRequested) {
 						sendKill();
 						continue;
 					}
 				}
-				let end = pending.indexOf(separator);
-				while (end >= 0 && !stopRequested) {
-					const record = pending.slice(0, end);
-					pending = pending.slice(end + 1);
-					if (!onRecord(record)) {
-						stopped = true;
-						requestStop();
-					}
-					end = pending.indexOf(separator);
-				}
+				if (!stopRequested) feed(text);
 			}
-			pending += decoder.decode();
-			if (pending && pid !== undefined && !stopRequested && !onRecord(pending)) stopped = true;
+			fragments.push(decoder.decode());
+			const last = fragments.join("");
+			if (last && pid !== undefined && !stopRequested && !onRecord(last)) stopped = true;
 			exitCode = (await proc).exitCode;
 		} catch (error) {
 			if (!stopRequested) throw error;
@@ -243,6 +264,7 @@ export async function runGuestRg(
 		if (exitCode === 127 && !stopRequested) throw new Error(RG_MISSING_MESSAGE);
 		return { exitCode, stderr, stopped };
 	} finally {
+		clearTimeout(deadline);
 		signal?.removeEventListener("abort", requestStop);
 	}
 }
@@ -416,6 +438,12 @@ export async function executeGuestGrep(
 		throw new Error(`Path not found: ${searchPath}`);
 	}
 	const glob = params.glob ? normalizeGrepGlob(params.glob) : undefined;
+	// rg skips --glob for a file named on its command line, so a searched file is matched by name here.
+	if (!isDirectory && glob) {
+		const excluding = glob.startsWith("!");
+		const matches = matchesToolGlob(path.posix.basename(searchPath), searchPath, excluding ? glob.slice(1) : glob, false);
+		if (matches === excluding) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
+	}
 	const collector = createRgGrepCollector({
 		limit: Math.max(1, Math.floor(params.limit ?? DEFAULT_GREP_LIMIT)),
 		context: grepContext(params),

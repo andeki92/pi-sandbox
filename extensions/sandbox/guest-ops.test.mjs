@@ -27,16 +27,30 @@ const HOST_RG = (() => {
 
 // A stand-in for the Gondolin VM that runs each exec on this machine, so the real
 // ripgrep, the pid-and-kill stop and the exit-127 path are all exercised. Like
-// Gondolin, aborting an exec ends its output and rejects it on the host side.
-function localVm({ killExitCode } = {}) {
+// Gondolin, aborting an exec only ends its output and rejects it on the host side:
+// the process keeps running. Every kill the runner sends is recorded in `kills`;
+// `kill: "fail"` or `kill: "hang"` stands in for a kill that cannot be delivered.
+const children = new Set();
+test.after(() => {
+	for (const child of children) child.kill("SIGKILL");
+});
+
+function localVm({ kill } = {}) {
+	const kills = [];
 	return {
+		kills,
 		fs: {
 			stat: (p) => fs.promises.stat(p),
 			access: (p) => fs.promises.access(p),
 		},
 		exec(argv, opts = {}) {
-			if (argv[0] === "kill" && killExitCode !== undefined) return Promise.resolve({ exitCode: killExitCode });
+			if (argv[0] === "/bin/sh" && argv[2] === 'kill "$1"') {
+				kills.push(argv[4]);
+				if (kill === "fail") return Promise.resolve({ exitCode: 1 });
+				if (kill === "hang") return new Promise(() => {});
+			}
 			const child = spawn(argv[0], argv.slice(1), { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+			children.add(child);
 			const queue = [];
 			let wake;
 			let open = 2;
@@ -52,12 +66,14 @@ function localVm({ killExitCode } = {}) {
 			child.stderr.on("data", push("stderr")).on("end", end);
 			const done = new Promise((resolve, reject) => {
 				child.on("error", reject);
-				child.on("close", (code, signal) => resolve({ exitCode: code ?? 128, signal }));
+				child.on("close", (code, signal) => {
+					children.delete(child);
+					resolve({ exitCode: code ?? 128, signal });
+				});
 				opts.signal?.addEventListener("abort", () => {
 					open = 0;
 					wake?.();
 					reject(new Error("exec aborted"));
-					child.kill(); // tidy up after the test; Gondolin leaves the process running
 				});
 			});
 			return {
@@ -152,31 +168,72 @@ test("an image without rg gets an error naming build-image", async () => {
 	});
 });
 
-test("stopping early and aborting both end rg instead of leaving it running", async () => {
-	const { dir } = workspace();
-	const g = guest(dir);
-	// Without a stop this search never ends.
-	const endless = ["--text", "--line-buffered", "--no-filename", ".", "/dev/urandom"];
-	const opts = { cwd: dir, env: g.guestEnv, rgPath: HOST_RG };
-	const stopped = await runGuestRg(g.vm, endless, opts, () => false);
-	assert.equal(stopped.stopped, true);
+test("stopping early and aborting both kill rg in the guest", async () => {
+	const { dir, write } = workspace();
+	write("big.txt", "line\n".repeat(20_000));
+	// rg blocks opening a FIFO nothing writes to, so only a kill ends this search.
+	const fifo = path.join(dir, "blocked");
+	execFileSync("mkfifo", [fifo]);
+	const blocked = ["--no-filename", ".", fifo];
+	const opts = { cwd: dir, env: { PATH: GUEST_PATH }, rgPath: HOST_RG };
+	const isPid = (pid) => /^\d+$/.test(pid);
 
-	const controller = new AbortController();
-	setTimeout(() => controller.abort(), 200);
-	await assert.rejects(
-		runGuestRg(g.vm, endless, { ...opts, signal: controller.signal }, () => true),
-		/Operation aborted/,
-	);
+	let vm = localVm();
+	assert.equal((await runGuestRg(vm, ["--no-filename", ".", "big.txt"], opts, () => false)).stopped, true);
+	assert.equal(vm.kills.length, 1);
+	assert.ok(isPid(vm.kills[0]));
+
+	vm = localVm();
+	const late = new AbortController();
+	setTimeout(() => late.abort(), 200);
+	await assert.rejects(runGuestRg(vm, blocked, { ...opts, signal: late.signal }, () => true), /Operation aborted/);
+	assert.equal(vm.kills.length, 1);
 
 	// An abort before rg's pid has been read still kills it once the pid arrives.
+	vm = localVm();
 	const early = new AbortController();
-	const pending = runGuestRg(g.vm, endless, { ...opts, signal: early.signal }, () => true);
+	const pending = runGuestRg(vm, blocked, { ...opts, signal: early.signal }, () => true);
 	early.abort();
 	await assert.rejects(pending, /Operation aborted/);
+	assert.equal(vm.kills.length, 1);
 
-	// A kill that fails cuts the exec off rather than waiting on rg forever.
-	const failingKill = localVm({ killExitCode: 1 });
-	assert.equal((await runGuestRg(failingKill, endless, opts, () => false)).stopped, true);
+	// A kill that fails, or never answers, cuts the exec off rather than waiting on rg forever.
+	for (const kill of ["fail", "hang"]) {
+		vm = localVm({ kill });
+		const abort = new AbortController();
+		setTimeout(() => abort.abort(), 100);
+		const started = Date.now();
+		await assert.rejects(runGuestRg(vm, blocked, { ...opts, signal: abort.signal, stopGraceMs: 300 }, () => true), /Operation aborted/);
+		assert.equal(vm.kills.length, 1, kill);
+		assert.ok(Date.now() - started < 5_000, kill);
+	}
+});
+
+test("the kill is the guest shell's builtin, never a same-name host-command shim on PATH", async () => {
+	const { dir } = workspace();
+	const fifo = path.join(dir, "blocked");
+	execFileSync("mkfifo", [fifo]);
+	const shims = fs.mkdtempSync(path.join(os.tmpdir(), "shims-"));
+	const marker = path.join(shims, "ran");
+	fs.writeFileSync(path.join(shims, "kill"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+	const abort = new AbortController();
+	setTimeout(() => abort.abort(), 200);
+	const opts = { cwd: dir, env: { PATH: `${shims}:${GUEST_PATH}` }, rgPath: HOST_RG, signal: abort.signal, stopGraceMs: 60_000 };
+	// The real kill must end rg: a shim would leave it blocked until the long grace period.
+	await assert.rejects(runGuestRg(localVm(), ["--no-filename", ".", fifo], opts, () => true), /Operation aborted/);
+	assert.equal(fs.existsSync(marker), false);
+});
+
+test("a record split across many chunks arrives whole", async () => {
+	const { dir, write } = workspace();
+	const long = "x".repeat(4 * 1024 * 1024);
+	write("long.txt", `${long}\nshort\n`);
+	const records = [];
+	await runGuestRg(localVm(), ["--no-filename", "--no-line-number", ".", "long.txt"], { cwd: dir, env: {}, rgPath: HOST_RG }, (r) => {
+		records.push(r);
+		return true;
+	});
+	assert.deepEqual(records.map((r) => r.length), [long.length, 5]);
 });
 
 test("the image's ripgrep runs by absolute path, never a same-name host-command shim on PATH", async () => {
@@ -198,6 +255,8 @@ test("an including grep glob never brings back gitignored files or .git", async 
 	// A searched file is matched by its name, as rg does.
 	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "*.md" })), "No matches found");
 	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "*.ts" })), "app.ts:2: enum ProposalKind {}");
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "!*.ts" })), "No matches found");
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "!*.md" })), "app.ts:2: enum ProposalKind {}");
 });
 
 test("grep keeps a directory whose name starts with two dots", async () => {
