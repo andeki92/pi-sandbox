@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+// Release pi-sandbox. Every step refuses rather than guesses; nothing here
+// force-pushes, moves or deletes a tag (the repo's rulesets forbid that anyway).
+//
+//   prepare <version>   on an up-to-date main: branch release/v<version>, set the
+//                       version in package.json/package-lock.json, turn the
+//                       CHANGELOG's "## Unreleased" into "## [<version>] - <date>",
+//                       and commit. Open a PR from the branch and merge it.
+//   check <version>     every gate a release must pass, on the current main
+//   tag <version>       check, then create the annotated tag v<version> locally
+//   publish <version>   push v<version> and create its GitHub release, once the
+//                       tag is the tip of origin/main and the gates still hold
+//
+// Test seams (used by test/release.test.mjs): RELEASE_GH (default "gh"),
+// RELEASE_VERIFY (a shell command; default "bin/pi-sandbox verify"),
+// RELEASE_TODAY (YYYY-MM-DD).
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const ROOT = process.cwd();
+const GH = process.env.RELEASE_GH || "gh";
+const VERIFY = process.env.RELEASE_VERIFY || "bin/pi-sandbox verify";
+
+class Refusal extends Error {}
+const refuse = (msg) => {
+	throw new Refusal(msg);
+};
+const log = (msg) => process.stdout.write(`[release] ${msg}\n`);
+
+function run(cmd, args, opts = {}) {
+	const r = spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8", ...opts });
+	if (r.error) refuse(`${cmd} failed to start: ${r.error.message}`);
+	return r;
+}
+function git(...args) {
+	const r = run("git", args);
+	if (r.status !== 0) refuse(`git ${args.join(" ")} failed: ${r.stderr.trim()}`);
+	return r.stdout.trim();
+}
+function gh(...args) {
+	const r = run(GH, args);
+	if (r.status !== 0) refuse(`${GH} ${args.join(" ")} failed: ${(r.stderr || r.stdout).trim()}`);
+	return r.stdout;
+}
+
+// --- versions -----------------------------------------------------------------
+const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
+function parseVersion(v) {
+	const m = SEMVER.exec(v ?? "");
+	if (!m) refuse(`"${v}" is not a release version (X.Y.Z, no "v", no pre-release suffix).`);
+	return m.slice(1).map(Number);
+}
+const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+function latestTag(except) {
+	const tags = git("tag", "--list", "v*")
+		.split("\n")
+		.filter((t) => t !== except && SEMVER.test(t.slice(1)));
+	return tags.sort((a, b) => cmp(parseVersion(b.slice(1)), parseVersion(a.slice(1))))[0];
+}
+
+// --- repo state -----------------------------------------------------------------
+function readJson(file) {
+	return JSON.parse(fs.readFileSync(path.join(ROOT, file), "utf8"));
+}
+function assertPackageRoot() {
+	if (!fs.existsSync(path.join(ROOT, "package.json")) || readJson("package.json").name !== "pi-sandbox") {
+		refuse("Run this from the root of the pi-sandbox repository.");
+	}
+}
+function repoSlug() {
+	// The configured URL, not `git remote get-url`, which applies insteadOf rewrites.
+	const url = git("config", "--get", "remote.origin.url");
+	const m = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(url);
+	if (!m) refuse(`origin (${url}) is not a GitHub repository.`);
+	return m[1];
+}
+function assertCleanMainUpToDate() {
+	if (git("status", "--porcelain")) refuse("The working tree has uncommitted changes.");
+	const branch = git("rev-parse", "--abbrev-ref", "HEAD");
+	if (branch !== "main") refuse(`Releases come from main; this is "${branch}".`);
+	// Never prune here: with fetch.pruneTags set, a fetch deletes the tag "tag" just made.
+	git("-c", "fetch.prune=false", "-c", "fetch.pruneTags=false", "fetch", "--quiet", "--tags", "origin");
+	const head = git("rev-parse", "HEAD");
+	const remote = git("rev-parse", "origin/main");
+	if (head !== remote) refuse(`main (${head.slice(0, 7)}) is not origin/main (${remote.slice(0, 7)}): pull or push first.`);
+	return head;
+}
+
+// --- CHANGELOG ------------------------------------------------------------------
+function changelogSection(version) {
+	const text = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
+	const heading = new RegExp(`^## \\[${version.replace(/\./g, "\\.")}\\] - \\d{4}-\\d{2}-\\d{2}$`, "m");
+	const m = heading.exec(text);
+	if (!m) return undefined;
+	const rest = text.slice(m.index + m[0].length);
+	const next = rest.search(/^## /m);
+	return (next === -1 ? rest : rest.slice(0, next)).trim();
+}
+
+// --- gates ----------------------------------------------------------------------
+function requiredChecks(slug) {
+	const rules = JSON.parse(gh("api", `repos/${slug}/rules/branches/main`));
+	const contexts = rules
+		.filter((r) => r.type === "required_status_checks")
+		.flatMap((r) => r.parameters?.required_status_checks ?? [])
+		.map((c) => c.context);
+	if (contexts.length === 0) refuse("main has no required status checks in its rulesets; refusing to release unchecked code.");
+	return [...new Set(contexts)];
+}
+function assertCiGreen(slug, sha) {
+	const required = requiredChecks(slug);
+	const runs = JSON.parse(gh("api", `repos/${slug}/commits/${sha}/check-runs?per_page=100`)).check_runs ?? [];
+	for (const name of required) {
+		const latest = runs.filter((r) => r.name === name).sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)))[0];
+		if (!latest) refuse(`CI check "${name}" has not run on ${sha.slice(0, 7)}.`);
+		if (latest.status !== "completed") refuse(`CI check "${name}" is still ${latest.status} on ${sha.slice(0, 7)}.`);
+		if (latest.conclusion !== "success") refuse(`CI check "${name}" is ${latest.conclusion} on ${sha.slice(0, 7)}.`);
+	}
+	log(`CI green on ${sha.slice(0, 7)}: ${required.join(", ")}`);
+}
+/** `releasing`: the tag being published, which already exists and isn't "a previous release". */
+function assertVersionReady(version, releasing) {
+	const v = parseVersion(version);
+	const pkg = readJson("package.json").version;
+	const lock = readJson("package-lock.json");
+	if (pkg !== version) refuse(`package.json is at ${pkg}, not ${version}: run "prepare ${version}" first.`);
+	if (lock.version !== version || lock.packages?.[""]?.version !== version) refuse(`package-lock.json is not at ${version}.`);
+	const latest = latestTag(releasing);
+	if (latest && cmp(v, parseVersion(latest.slice(1))) <= 0) refuse(`${version} is not newer than the latest release, ${latest}.`);
+	const section = changelogSection(version);
+	if (section === undefined) refuse(`CHANGELOG.md has no "## [${version}] - YYYY-MM-DD" section.`);
+	if (!section) refuse(`CHANGELOG.md's ${version} section is empty.`);
+}
+function assertTagFree(slug, tag) {
+	if (git("tag", "--list", tag)) refuse(`${tag} already exists locally.`);
+	if (run("git", ["ls-remote", "--exit-code", "--tags", "origin", `refs/tags/${tag}`]).status === 0) {
+		refuse(`${tag} already exists on origin; published tags can't be moved.`);
+	}
+}
+function runVerify() {
+	log(`Running ${VERIFY} (boots a real VM)...`);
+	const r = spawnSync(VERIFY, { cwd: ROOT, shell: true, stdio: "inherit", env: { ...process.env, PI_SANDBOX_ROOT: ROOT } });
+	if (r.status !== 0) refuse(`${VERIFY} failed (exit ${r.status}).`);
+}
+
+// --- commands -------------------------------------------------------------------
+function prepare(version) {
+	parseVersion(version);
+	assertCleanMainUpToDate();
+	const tag = `v${version}`;
+	assertTagFree(repoSlug(), tag);
+	const latest = latestTag();
+	if (latest && cmp(parseVersion(version), parseVersion(latest.slice(1))) <= 0) refuse(`${version} is not newer than ${latest}.`);
+
+	const file = path.join(ROOT, "CHANGELOG.md");
+	const text = fs.readFileSync(file, "utf8");
+	const m = /^## Unreleased[ \t]*\n/m.exec(text);
+	if (!m) refuse('CHANGELOG.md has no "## Unreleased" section to release.');
+	const rest = text.slice(m.index + m[0].length);
+	const end = rest.search(/^## /m);
+	if (!(end === -1 ? rest : rest.slice(0, end)).trim()) refuse("CHANGELOG.md's Unreleased section is empty: nothing to release.");
+	const today = process.env.RELEASE_TODAY || new Date().toISOString().slice(0, 10);
+
+	git("switch", "--quiet", "-c", `release/${tag}`);
+	fs.writeFileSync(file, `${text.slice(0, m.index)}## Unreleased\n\n## [${version}] - ${today}\n${rest}`);
+	for (const f of ["package.json", "package-lock.json"]) {
+		const j = readJson(f);
+		j.version = version;
+		if (f === "package-lock.json" && j.packages?.[""]) j.packages[""].version = version;
+		fs.writeFileSync(path.join(ROOT, f), `${JSON.stringify(j, null, 2)}\n`);
+	}
+	git("add", "CHANGELOG.md", "package.json", "package-lock.json");
+	git("commit", "--quiet", "-m", `chore: release ${version}`);
+	log(`On branch release/${tag} with "chore: release ${version}". Open a PR from it; after it merges, run: check ${version}`);
+}
+
+function check(version) {
+	assertPackageRoot();
+	parseVersion(version);
+	const sha = assertCleanMainUpToDate();
+	const slug = repoSlug();
+	assertTagFree(slug, `v${version}`);
+	assertVersionReady(version);
+	assertCiGreen(slug, sha);
+	runVerify();
+	log(`${version} is ready to tag at ${sha.slice(0, 7)}.`);
+	return sha;
+}
+
+function tag(version) {
+	const sha = check(version);
+	git("tag", "--annotate", `v${version}`, "--message", `pi-sandbox ${version}`, sha);
+	log(`Created v${version} at ${sha.slice(0, 7)} (local only). Publish with: publish ${version}`);
+}
+
+function publish(version) {
+	assertPackageRoot();
+	parseVersion(version);
+	const t = `v${version}`;
+	const sha = assertCleanMainUpToDate();
+	if (!git("tag", "--list", t)) refuse(`${t} doesn't exist locally: run "tag ${version}" first.`);
+	if (git("cat-file", "-t", t) !== "tag") refuse(`${t} is a lightweight tag; releases use annotated tags.`);
+	const target = git("rev-list", "-n", "1", t);
+	if (target !== sha) refuse(`${t} points at ${target.slice(0, 7)}, not origin/main (${sha.slice(0, 7)}).`);
+	const slug = repoSlug();
+	const remoteTag = run("git", ["ls-remote", "--tags", "origin", `refs/tags/${t}`]).stdout.trim().split(/\s+/)[0];
+	if (remoteTag) {
+		// Resume a publish whose release step failed: same tag object, no release yet.
+		if (remoteTag !== git("rev-parse", t)) refuse(`${t} on origin is a different tag object than the local one.`);
+		if (run(GH, ["release", "view", t, "--repo", slug]).status === 0) refuse(`${t} is already published.`);
+		log(`${t} is already on origin without a release; creating the release only.`);
+	} else {
+		assertVersionReady(version, t);
+		assertCiGreen(slug, sha);
+		git("push", "--quiet", "origin", `refs/tags/${t}`);
+	}
+	const notes = path.join(fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "release-")), "notes.md");
+	fs.writeFileSync(notes, `${changelogSection(version)}\n`);
+	gh("release", "create", t, "--repo", slug, "--title", `pi-sandbox ${version}`, "--notes-file", notes, "--verify-tag");
+	log(`Published ${t}. Consumers pinning a ref (PI_SANDBOX_REF) can now move to ${t}.`);
+}
+
+const [command, version] = process.argv.slice(2);
+const commands = { prepare, check, tag, publish };
+try {
+	if (!commands[command] || !version) {
+		process.stderr.write("Usage: scripts/release.mjs <prepare|check|tag|publish> <X.Y.Z>\n");
+		process.exit(2);
+	}
+	assertPackageRoot();
+	commands[command](version);
+} catch (e) {
+	if (e instanceof Refusal) {
+		process.stderr.write(`[release] REFUSED: ${e.message}\n`);
+		process.exit(3);
+	}
+	throw e;
+}

@@ -18,7 +18,7 @@
     "changelogPath": "./CHANGELOG.md"
   },
   "scripts": {
-    "test": "node --test \"extensions/**/*.test.mjs\"",
+    "test": "node --test \"extensions/**/*.test.mjs\" \"test/*.test.mjs\"",
     "typecheck": "tsc -p ."
   },
   "dependencies": {
