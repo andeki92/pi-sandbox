@@ -23,6 +23,7 @@ import {
 	resolveBackendConfig,
 	resolveGitHubAuth,
 } from "./policy.ts";
+import { loadToolPolicy } from "./tools.ts";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SANDBOX_ENTRY = path.join(PACKAGE_ROOT, "extensions", "sandbox", "index.ts");
@@ -173,6 +174,7 @@ try {
 
 	const sandboxConfig = loadSandboxConfig(process.env);
 	loadEgressPolicy(process.env, sandboxConfig);
+	loadToolPolicy(sandboxConfig);
 
 	const hasLocalImage = (imageRef) => {
 		try {

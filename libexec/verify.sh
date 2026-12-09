@@ -361,6 +361,22 @@ printf '%s\n' "$RPC_OUT"
 pass=$((pass + $(grep -c '^PASS:' <<<"$RPC_OUT" || true)))
 fail=$((fail + $(grep -c '^FAIL:' <<<"$RPC_OUT" || true)))
 
+printf '\n=== 3b. Default-deny host tools (scripted model) ===\n'
+TP_CFG="$WORK_TMP/tools-cfg"
+mkdir -p "$TP_CFG"
+printf '[tools]\nallow = ["host_probe_allowed"]\nask = ["host_probe_ask"]\n' > "$TP_CFG/sandbox.toml"
+TP_AGENT="$WORK_TMP/tools-agent"
+mkdir -p "$TP_AGENT"
+printf '{"defaultProjectTrust":"ask","defaultTools":["+codemode"],"packages":["%s"]}\n' "$ROOT" > "$TP_AGENT/settings.json"
+set +e
+TP_OUT="$(cd "$WORKSPACE" && PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG_DIR="$TP_CFG" \
+  PI_SANDBOX_PROBE_MARKER="$WORK_TMP/probe-marker" PI_USAGE_LOG_PATH="$WORK_TMP/usage-tools.jsonl" \
+  node "$ROOT/test/tool-policy.mjs" "$(command -v pi)" "$WORKSPACE" "$WORK_TMP/probe-marker" 2>&1)"
+set -e
+printf '%s\n' "$TP_OUT"
+pass=$((pass + $(grep -c '^PASS:' <<<"$TP_OUT" || true)))
+fail=$((fail + $(grep -c '^FAIL:' <<<"$TP_OUT" || true)))
+
 printf '\n=== 4. Installed setup (%s) ===\n' "$REAL_AGENT_DIR"
 if node - "$REAL_AGENT_DIR/settings.json" <<'NODE'
 import fs from "node:fs";

@@ -23,7 +23,38 @@ export interface SandboxFileConfig {
 		userName?: string;
 		userEmail?: string;
 	};
+	/** Host-side tools: deny > ask > allow; anything unlisted is denied. Combined across files. */
+	tools: {
+		allow: string[];
+		ask: string[];
+		deny: string[];
+	};
 	loadedFiles: string[];
+}
+
+/** Every section and key sandbox.toml accepts; anything else is a typo and fails closed. */
+const KNOWN_KEYS: Record<string, readonly string[]> = {
+	vm: ["image", "vmm", "rootfs"],
+	network: ["allowed_hosts", "extra_allowed_hosts"],
+	github: ["token_file", "use_host_auth", "allowed_repos"],
+	git: ["user_name", "user_email"],
+	tools: ["allow", "ask", "deny"],
+};
+
+function assertKnownKeys(table: TomlTable): void {
+	for (const [section, value] of Object.entries(table)) {
+		const known = KNOWN_KEYS[section];
+		if (!known) {
+			throw new Error(`Unknown section [${section}] in sandbox.toml (known: ${Object.keys(KNOWN_KEYS).join(", ")}).`);
+		}
+		if (value && typeof value === "object" && !Array.isArray(value)) {
+			for (const key of Object.keys(value)) {
+				if (!known.includes(key)) {
+					throw new Error(`Unknown key ${section}.${key} in sandbox.toml (known: ${known.join(", ")}).`);
+				}
+			}
+		}
+	}
 }
 
 /** `$PI_SANDBOX_CONFIG_DIR`, else `$XDG_CONFIG_HOME/pi-sandbox` (default `~/.config/pi-sandbox`). */
@@ -80,6 +111,7 @@ function expectOptionalStringArray(val: unknown, label: string): string[] | unde
 }
 
 function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void {
+	assertKnownKeys(table);
 	const vm = expectTable(table.vm, "vm");
 	if (vm) {
 		const image = expectOptionalString(vm.image, "vm.image");
@@ -122,6 +154,14 @@ function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void 
 		if (userName !== undefined) target.git.userName = userName;
 		if (userEmail !== undefined) target.git.userEmail = userEmail;
 	}
+
+	const tools = expectTable(table.tools, "tools");
+	if (tools) {
+		for (const key of ["allow", "ask", "deny"] as const) {
+			const list = expectOptionalStringArray(tools[key], `tools.${key}`);
+			if (list !== undefined) target.tools[key] = [...target.tools[key], ...list];
+		}
+	}
 }
 
 /**
@@ -154,6 +194,7 @@ export function loadSandboxConfig(
 		network: { extraAllowedHosts: [] },
 		github: {},
 		git: {},
+		tools: { allow: [], ask: [], deny: [] },
 		loadedFiles: [],
 	};
 

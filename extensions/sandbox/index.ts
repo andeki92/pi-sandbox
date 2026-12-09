@@ -47,6 +47,7 @@ import {
 	resolveGitHubAuth,
 	resolveHostGitIdentity,
 } from "./policy.ts";
+import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -127,6 +128,8 @@ export default function (pi: ExtensionAPI) {
 	let activeConfigFiles: string[] = [];
 	let activeGhAuthSource: string | null = null;
 	let activeSkillMounts: ReadOnlyHostMount[] = [];
+	// Deny every host tool until the config has loaded.
+	let activeToolPolicy: ToolPolicy = { allow: [], ask: [], deny: [] };
 
 	function currentState(): SandboxStatePayload {
 		return {
@@ -163,6 +166,7 @@ export default function (pi: ExtensionAPI) {
 			sandboxConfig,
 		);
 		const egress = loadEgressPolicy(process.env, sandboxConfig);
+		activeToolPolicy = loadToolPolicy(sandboxConfig);
 		const ghAuth = resolveGitHubAuth(process.env, sandboxConfig);
 		const gitIdentity = resolveHostGitIdentity(realLocalCwd, process.env, sandboxConfig);
 		const skillMounts = buildTrustedSkillMounts(
@@ -290,25 +294,53 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("tool_call", async (event) => {
-		if (event.toolName === "powershell") {
-			return {
-				block: true,
-				reason: "Blocked by pi-sandbox: Windows/PowerShell interop is disabled inside sandboxed sessions.",
-			};
-		}
-
-		if (event.toolName === "subagent") {
+	// Host-side tools: deny > ask > allow, anything unlisted denied (see tools.ts).
+	// Nested calls (codemode, tool_search) come through here too.
+	const approvedForSession = new Set<string>();
+	pi.on("tool_call", async (event, ctx) => {
+		const name = event.toolName;
+		if (name === "subagent") {
 			const input = event.input as Record<string, unknown> | undefined;
 			if (input && input.async === false) {
 				return {
 					block: true,
 					reason:
-						"Blocked by pi-sandbox: foreground subagents (async: false) do not load ambient extensions and would bypass Gondolin. Run background subagents (async: true) instead.",
+						"Blocked by pi-sandbox: foreground subagents (async: false) do not load ambient extensions and would bypass the sandbox. Run background subagents (async: true) instead.",
 				};
 			}
 		}
+
+		const verdict = decideTool(name, activeToolPolicy);
+		if (verdict.decision === "allow") return undefined;
+		if (verdict.decision === "ask") {
+			if (approvedForSession.has(name)) return undefined;
+			if (!ctx.hasUI) {
+				return { block: true, reason: `Blocked by pi-sandbox: "${name}" runs on the host and needs approval, but there is no UI to ask.` };
+			}
+			const preview = JSON.stringify(event.input ?? {}).slice(0, 400);
+			const once = "Allow once";
+			const session = `Allow ${name} for this session`;
+			const choice = await ctx.ui.select(`"${name}" runs on the host, outside the sandbox.\n\n${preview}`, [once, session, "Deny"]);
+			if (choice === once) return undefined;
+			if (choice === session) {
+				approvedForSession.add(name);
+				return undefined;
+			}
+			return { block: true, reason: `Blocked by pi-sandbox: the user declined running "${name}" on the host.` };
+		}
+		const why = verdict.rule === "default" ? "host tools are denied unless listed" : `denied by "${verdict.rule}"`;
+		return {
+			block: true,
+			reason: `Blocked by pi-sandbox: "${name}" runs on the host, outside the sandbox (${why}). It can be allowed under [tools] in ~/.config/pi-sandbox/sandbox.toml; do not retry it.`,
+		};
 	});
+
+	// Keep denied host tools out of the model's tool list (the gate above still applies).
+	function hideDeniedTools(): void {
+		const active = pi.getActiveTools();
+		const visible = active.filter((n) => decideTool(n, activeToolPolicy).decision !== "deny");
+		if (visible.length !== active.length) pi.setActiveTools(visible);
+	}
 
 	pi.registerCommand("sandbox", {
 		description: "Show Gondolin sandbox status, image, GitHub auth mode, and egress allowlist",
@@ -325,6 +357,7 @@ export default function (pi: ExtensionAPI) {
 					`Guest shell: ${shellPath}`,
 					`GitHub auth (host-substituted placeholder): ${activeGhAuthSource ?? "none (configure [github] in ~/.config/pi-sandbox/sandbox.toml or sandbox.local.toml)"}`,
 					`GitHub repo allowlist: ${activeAllowedRepos.length > 0 ? activeAllowedRepos.join(", ") : "(empty — all GitHub repository access denied)"}`,
+					`Host tools: allow ${activeToolPolicy.allow.join(", ") || "-"}; ask ${activeToolPolicy.ask.join(", ") || "-"}; deny ${activeToolPolicy.deny.join(", ") || "-"} (everything else denied)`,
 					`Egress policy (${activeEgressSource}): ${activeAllowedHosts.length} allowlisted host(s), internal ranges blocked, synthetic DNS`,
 				].join("\n"),
 				"info",
@@ -385,6 +418,7 @@ export default function (pi: ExtensionAPI) {
 			const message = error instanceof Error ? error.message : String(error);
 			failClosedExit(message);
 		}
+		hideDeniedTools();
 		const workspace = activeBackend?.guestWorkspace ?? "/workspace";
 		if (event.systemPromptOptions) {
 			const ghNote = activeGhAuthSource
@@ -397,6 +431,7 @@ export default function (pi: ExtensionAPI) {
 					`The project working directory is mounted read-write at ${workspace}.`,
 					ghNote,
 					"Use gh-first GitHub workflows. Repository access is host-enforced for every client; an empty combined allowed_repos denies all GitHub access. GraphQL and repository discovery are blocked; use repository-scoped gh api REST calls.",
+					"Tools other than the built-in file and shell tools run on the host; the sandbox blocks those not allowed in its [tools] policy. A blocked tool stays blocked: do not retry it or work around it.",
 					"Host files outside the project (~/.kube, ~/.oci, ~/.ssh, ~/.pi, ~/Library, /mnt/c, /Volumes), host environment variables, and non-allowlisted network hosts are unavailable inside the VM.",
 				].join("\n"),
 			};

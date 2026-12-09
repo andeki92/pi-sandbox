@@ -30,6 +30,16 @@ use_host_auth = false
 # files. Empty means NO GitHub access, public repositories included.
 allowed_repos = []
 
+[tools]
+# Pi's file and shell tools run inside the VM. Every other tool (extension
+# tools, MCP tools, Pi's powershell) runs on the host, so it is denied unless
+# listed here. Order: deny, then ask, then allow; names or "prefix_*" globs.
+# "ask" prompts on each call (Allow once / for this session / Deny) and blocks
+# when there is no UI. Combined across sandbox.toml and sandbox.local.toml.
+allow = []
+ask = []
+deny = []
+
 [git]
 # Commit identity inside the VM (defaults to the host's `git config`).
 # user_name = ""
