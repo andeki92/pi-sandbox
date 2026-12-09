@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit review settings. Pull requests from forks are always reviewed with
+# this file as it is on main, never with a fork's copy.
+
+language: en-US
+
+reviews:
+  # A security boundary: thorough over quiet.
+  profile: assertive
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  suggested_reviewers: false   # one maintainer
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!package-lock.json"
+  path_instructions:
+    - path: "**"
+      instructions: |
+        pi-sandbox is a security boundary: Pi's tools run in a VM, and nothing may
+        widen what the VM or a host-side tool can reach unless the change says so.
+        - Fail closed. Any error loading config, the VM, the image or the extension
+          must stop Pi from starting, never fall back to running tools on the host.
+        - Flag any change that widens access: guest file mounts, protected paths
+          (extensions/sandbox/protect.ts), the credential path list (mounts.ts), the
+          egress allowlist or GitHub repo guard (egress.ts, github.ts), the tool
+          policy (tools.ts), the host-command bridge (bridge.ts), or the guest env.
+          Ask for a test that pins the new boundary.
+        - The guest must never see a real credential: tokens stay host-side and are
+          swapped in only for named hosts.
+        - Config parsing must reject unknown keys and malformed values.
+    - path: "extensions/**/*.ts"
+      instructions: |
+        - Runs inside Pi on the host with the user's permissions; Node built-ins only,
+          no new runtime dependencies without a reason.
+        - A thrown error or unhandled rejection in a hook can take down Pi: check
+          streams and child processes for error handlers.
+        - Policy changes need a unit test (extensions/sandbox/*.test.mjs) and, for
+          anything observable in a session, a check in libexec/verify.sh.
+    - path: "{bin/**,libexec/**/*.sh,scripts/**}"
+      instructions: |
+        - bash with set -euo pipefail; must work on macOS (bash 3.2 for anything
+          run before bootstrap) and Linux.
+        - Quote every expansion; never build a command line out of untrusted input.
+        - Never overwrite a user's real file where a symlink was expected.
+    - path: "scripts/release.mjs"
+      instructions: |
+        Release gates must refuse, never guess. Nothing may push, move or delete a
+        published tag. A new gate needs a refusal test in test/release.test.mjs.
+    - path: ".github/workflows/**"
+      instructions: |
+        - Actions pinned to full commit SHAs, GitHub-owned actions only.
+        - permissions: contents: read unless a job needs more, and say why.
+        - persist-credentials: false on checkout.
+
+chat:
+  # Answer when mentioned, not on every comment.
+  auto_reply: false
+
+knowledge_base:
+  # On a public repository owned by a personal account, anyone can chat with
+  # CodeRabbit, and chat creates Learnings that later apply to every review.
+  # Review rules live in this file instead, where changes are reviewed.
+  opt_out: true
+
+issue_enrichment:
+  # No automatic plans or analysis on issues anyone can open.
+  auto_enrich:
+    enabled: false
+  planning:
+    enabled: false
