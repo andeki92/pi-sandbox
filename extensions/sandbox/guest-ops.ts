@@ -134,7 +134,7 @@ export function guestLsOps(
 /** The longest line grep prints, as Pi's host grep (GREP_MAX_LINE_LENGTH). */
 const GREP_MAX_LINE_LENGTH = 500;
 
-/** sh exits 127 when it cannot run rg, as on the alpine-base fallback image. */
+/** What grep and find say when the image has no rg (the alpine-base fallback has none). */
 export const RG_MISSING_MESSAGE =
 	"ripgrep (rg) is not in the guest image, so grep and find cannot run in the sandbox. Run `pi-sandbox build-image`, or search with bash meanwhile.";
 
@@ -175,7 +175,9 @@ export async function runGuestRg(
 	const separator = options.separator ?? "\n";
 	if (signal?.aborted) throw new Error("Operation aborted");
 	const cutOff = new AbortController();
-	const proc = vm.exec(["/bin/sh", "-c", 'echo "$$"; exec "$0" "$@"', options.rgPath ?? GUEST_RG_PATH, ...args], {
+	// sh's own exit status for an exec that cannot run differs (127 in dash, 126 in bash), so test first.
+	const script = 'echo "$$"; [ -x "$0" ] || exit 127; exec "$0" "$@"';
+	const proc = vm.exec(["/bin/sh", "-c", script, options.rgPath ?? GUEST_RG_PATH, ...args], {
 		cwd: options.cwd,
 		env: options.env,
 		signal: cutOff.signal,
