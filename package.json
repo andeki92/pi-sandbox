@@ -21,7 +21,8 @@
     "changelogPath": "./CHANGELOG.md"
   },
   "scripts": {
-    "test": "node --test extensions/sandbox/policy.test.mjs extensions/usage-insights/schema.test.mjs"
+    "test": "node --test extensions/sandbox/policy.test.mjs extensions/usage-insights/schema.test.mjs",
+    "typecheck": "tsc -p ."
   },
   "dependencies": {
     "@earendil-works/gondolin": "0.14.0"
@@ -40,5 +41,8 @@
   "license": "MIT",
   "bin": {
     "pi-sandbox": "bin/pi-sandbox"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
   }
 }

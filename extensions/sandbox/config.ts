@@ -1,0 +1,161 @@
+// Loads ~/.config/sandbox.toml (+ sandbox.local.toml) into one validated config.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseToml, type TomlTable } from "./toml.ts";
+
+export interface SandboxFileConfig {
+	vm: {
+		image?: string;
+		vmm?: string;
+		rootfs?: string;
+	};
+	network: {
+		allowedHosts?: string[];
+		extraAllowedHosts: string[];
+	};
+	github: {
+		tokenFile?: string;
+		useHostAuth?: boolean;
+		allowedRepos?: string[];
+	};
+	git: {
+		userName?: string;
+		userEmail?: string;
+	};
+	loadedFiles: string[];
+}
+
+export function expandHomePath(raw: string, homeDir: string = os.homedir()): string {
+	if (raw === "~") return homeDir;
+	if (raw.startsWith("~/")) return path.join(homeDir, raw.slice(2));
+	return path.resolve(raw);
+}
+
+function expectTable(val: unknown, label: string): TomlTable | undefined {
+	if (val === undefined) return undefined;
+	if (typeof val !== "object" || val === null || Array.isArray(val)) {
+		throw new Error(`Invalid sandbox config: "${label}" must be a TOML table`);
+	}
+	return val as TomlTable;
+}
+
+function expectOptionalString(val: unknown, label: string): string | undefined {
+	if (val === undefined) return undefined;
+	if (typeof val !== "string") {
+		throw new Error(`Invalid sandbox config: "${label}" must be a string`);
+	}
+	const trimmed = val.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function expectOptionalBoolean(val: unknown, label: string): boolean | undefined {
+	if (val === undefined) return undefined;
+	if (typeof val !== "boolean") {
+		throw new Error(`Invalid sandbox config: "${label}" must be a boolean`);
+	}
+	return val;
+}
+
+function expectOptionalStringArray(val: unknown, label: string): string[] | undefined {
+	if (val === undefined) return undefined;
+	if (!Array.isArray(val)) {
+		throw new Error(`Invalid sandbox config: "${label}" must be an array of strings`);
+	}
+	const out: string[] = [];
+	for (const entry of val) {
+		if (typeof entry !== "string") {
+			throw new Error(`Invalid sandbox config: every entry in "${label}" must be a string`);
+		}
+		out.push(entry);
+	}
+	return out;
+}
+
+function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void {
+	const vm = expectTable(table.vm, "vm");
+	if (vm) {
+		const image = expectOptionalString(vm.image, "vm.image");
+		const vmm = expectOptionalString(vm.vmm, "vm.vmm");
+		const rootfs = expectOptionalString(vm.rootfs, "vm.rootfs");
+		if (image !== undefined) target.vm.image = image;
+		if (vmm !== undefined) target.vm.vmm = vmm;
+		if (rootfs !== undefined) target.vm.rootfs = rootfs;
+	}
+
+	const network = expectTable(table.network, "network");
+	if (network) {
+		const allowed = expectOptionalStringArray(network.allowed_hosts, "network.allowed_hosts");
+		const extra = expectOptionalStringArray(
+			network.extra_allowed_hosts,
+			"network.extra_allowed_hosts",
+		);
+		if (allowed !== undefined) target.network.allowedHosts = allowed;
+		if (extra !== undefined) {
+			target.network.extraAllowedHosts = [...target.network.extraAllowedHosts, ...extra];
+		}
+	}
+
+	const github = expectTable(table.github, "github");
+	if (github) {
+		const tokenFile = expectOptionalString(github.token_file, "github.token_file");
+		const useHostAuth = expectOptionalBoolean(github.use_host_auth, "github.use_host_auth");
+		const repos = expectOptionalStringArray(github.allowed_repos, "github.allowed_repos");
+		if (tokenFile !== undefined) target.github.tokenFile = tokenFile;
+		if (useHostAuth !== undefined) target.github.useHostAuth = useHostAuth;
+		if (repos !== undefined) {
+			target.github.allowedRepos = [...(target.github.allowedRepos ?? []), ...repos];
+		}
+	}
+
+	const git = expectTable(table.git, "git");
+	if (git) {
+		const userName = expectOptionalString(git.user_name, "git.user_name");
+		const userEmail = expectOptionalString(git.user_email, "git.user_email");
+		if (userName !== undefined) target.git.userName = userName;
+		if (userEmail !== undefined) target.git.userEmail = userEmail;
+	}
+}
+
+/**
+ * Loads `~/.config/sandbox.toml` and merges optional `~/.config/sandbox.local.toml`
+ * on top (or a custom path via `PI_SANDBOX_CONFIG` / explicit `configPath`).
+ */
+export function loadSandboxConfig(
+	env: NodeJS.ProcessEnv = process.env,
+	configPath?: string,
+	localConfigPath?: string,
+): SandboxFileConfig {
+	const xdgConfig = env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+	const basePath =
+		configPath ??
+		(env.PI_SANDBOX_CONFIG?.trim()
+			? expandHomePath(env.PI_SANDBOX_CONFIG.trim())
+			: path.join(xdgConfig, "sandbox.toml"));
+
+	const resolvedLocalPath =
+		localConfigPath ??
+		(configPath || env.PI_SANDBOX_CONFIG?.trim()
+			? path.join(
+					path.dirname(basePath),
+					path.basename(basePath).replace(/\.toml$/i, ".local.toml"),
+				)
+			: path.join(xdgConfig, "sandbox.local.toml"));
+
+	const config: SandboxFileConfig = {
+		vm: {},
+		network: { extraAllowedHosts: [] },
+		github: {},
+		git: {},
+		loadedFiles: [],
+	};
+
+	for (const candidate of [basePath, resolvedLocalPath]) {
+		if (!candidate || !fs.existsSync(candidate)) continue;
+		const parsed = parseToml(fs.readFileSync(candidate, "utf8"));
+		mergeTomlIntoConfig(config, parsed);
+		config.loadedFiles.push(candidate);
+	}
+
+	return config;
+}
