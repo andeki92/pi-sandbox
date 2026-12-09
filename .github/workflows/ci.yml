@@ -14,12 +14,11 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Linux only. GitHub's macOS runners have no nested virtualization, so they can't
+    # boot the VM, and they often wait in a queue. A real Mac runs `pi-sandbox verify`
+    # before every release instead (scripts/release.mjs check).
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
