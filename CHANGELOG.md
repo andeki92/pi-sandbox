@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add a `release` skill and `scripts/release.mjs`, with tests: releases come only from a green, verified `main`, and published tags are never moved.
+- Run `pi-sandbox verify` in CI against a real VM on Linux.
+
 ## [0.2.0] - 2026-12-09
 
 Moved out of andeki92/dotfiles into its own repository (history kept).
