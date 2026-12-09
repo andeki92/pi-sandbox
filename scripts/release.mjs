@@ -182,16 +182,26 @@ function prepare(version) {
 	if (!(end === -1 ? rest : rest.slice(0, end)).trim()) refuse("CHANGELOG.md's Unreleased section is empty: nothing to release.");
 	const today = process.env.RELEASE_TODAY || new Date().toISOString().slice(0, 10);
 
-	git("switch", "--quiet", "-c", `release/${tag}`);
-	fs.writeFileSync(file, `${text.slice(0, m.index)}## Unreleased\n\n## [${version}] - ${today}\n${rest}`);
-	for (const f of ["package.json", "package-lock.json"]) {
-		const j = readJson(f);
-		j.version = version;
-		if (f === "package-lock.json" && j.packages?.[""]) j.packages[""].version = version;
-		fs.writeFileSync(path.join(ROOT, f), `${JSON.stringify(j, null, 2)}\n`);
+	const branch = `release/${tag}`;
+	git("switch", "--quiet", "-c", branch);
+	try {
+		fs.writeFileSync(file, `${text.slice(0, m.index)}## Unreleased\n\n## [${version}] - ${today}\n${rest}`);
+		for (const f of ["package.json", "package-lock.json"]) {
+			const j = readJson(f);
+			j.version = version;
+			if (f === "package-lock.json" && j.packages?.[""]) j.packages[""].version = version;
+			fs.writeFileSync(path.join(ROOT, f), `${JSON.stringify(j, null, 2)}\n`);
+		}
+		git("add", "CHANGELOG.md", "package.json", "package-lock.json");
+		git("commit", "--quiet", "-m", `chore: release ${version}`);
+	} catch (e) {
+		// Undo everything prepare did (the tree was clean on main before it), so the
+		// fix for whatever refused, a commit hook say, is followed by a plain re-run.
+		run("git", ["reset", "--quiet", "--hard"]);
+		run("git", ["switch", "--quiet", "main"]);
+		run("git", ["branch", "--quiet", "-D", branch]);
+		throw e;
 	}
-	git("add", "CHANGELOG.md", "package.json", "package-lock.json");
-	git("commit", "--quiet", "-m", `chore: release ${version}`);
 	log(`On branch release/${tag} with "chore: release ${version}". Open a PR from it; after it merges, run: check ${version}`);
 }
 
@@ -245,7 +255,9 @@ function publish(version) {
 		assertVersionReady(version, t);
 		assertCiGreen(slug, sha);
 		section = notesFromTag();
-		git("push", "--quiet", "origin", `refs/tags/${t}`);
+		// Only this tag: push.followTags would also publish any other unpublished
+		// annotated tag reachable from it, and published tags can never be removed.
+		git("push", "--quiet", "--no-follow-tags", "origin", `refs/tags/${t}`);
 	}
 	const notes = path.join(fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "release-")), "notes.md");
 	fs.writeFileSync(notes, `${section}\n`);

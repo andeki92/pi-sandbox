@@ -58,6 +58,8 @@ function setup({ unreleased = "- a change\n" } = {}) {
 	// As in a config that prunes on fetch: a local tag must survive the script's fetches.
 	g("config", "fetch.prune", "true");
 	g("config", "fetch.pruneTags", "true");
+	// As in a config that pushes reachable annotated tags along with any push.
+	g("config", "push.followTags", "true");
 	g("remote", "add", "origin", "https://github.com/acme/pi-sandbox.git");
 	// The per-remote keys win over fetch.*, so set those too.
 	g("config", "remote.origin.prune", "true");
@@ -419,5 +421,99 @@ test("tag refuses when either lockfile version field disagrees", () => {
 		} finally {
 			t.cleanup();
 		}
+	}
+});
+
+test("publish pushes only the release tag, even with push.followTags", () => {
+	const t = setup();
+	try {
+		t.prepared();
+		// An unpublished annotated tag on an older commit, reachable from the release.
+		t.g("tag", "-a", "experiment", "-m", "not for release", "HEAD~1");
+		assert.equal(t.release(["tag", "0.3.0"]).code, 0);
+		const r = t.release(["publish", "0.3.0"]);
+		assert.equal(r.code, 0, r.out);
+		const remoteTags = sh(t.tmp, "git", ["--git-dir", t.remote, "tag", "--list"]).split("\n");
+		assert.deepEqual(remoteTags.sort(), ["v0.2.0", "v0.3.0"]);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("a prepare whose commit is rejected rolls back, so it can simply be re-run", () => {
+	const t = setup();
+	try {
+		const hook = path.join(t.work, ".git", "hooks", "pre-commit");
+		fs.writeFileSync(hook, "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n", { mode: 0o755 });
+		refused(t.release(["prepare", "0.3.0"]), /hook says no|commit/);
+		assert.equal(t.g("rev-parse", "--abbrev-ref", "HEAD"), "main");
+		assert.equal(t.g("status", "--porcelain"), "", "nothing left staged or modified");
+		assert.equal(t.g("branch", "--list", "release/v0.3.0"), "", "no half-made branch");
+		fs.rmSync(hook);
+		assert.equal(t.release(["prepare", "0.3.0"]).code, 0);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("the remaining gates each refuse before doing anything", () => {
+	// An empty dated section.
+	const empty = setup();
+	try {
+		empty.prepared();
+		const file = path.join(empty.work, "CHANGELOG.md");
+		fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("- a change\n", ""));
+		empty.g("commit", "-qam", "empty the section");
+		empty.g("push", "-q", "origin", "main");
+		empty.state(empty.green(empty.g("rev-parse", "HEAD")));
+		refused(empty.release(["tag", "0.3.0"]), /section is empty/);
+		assert.equal(empty.g("tag", "--list", "v0.3.0"), "");
+	} finally {
+		empty.cleanup();
+	}
+	// Not the pi-sandbox repository.
+	const other = setup();
+	try {
+		fs.writeFileSync(path.join(other.work, "package.json"), '{"name":"something-else","version":"0.2.0"}\n');
+		refused(other.release(["check", "0.3.0"]), /root of the pi-sandbox repository/);
+	} finally {
+		other.cleanup();
+	}
+	// An origin that isn't on GitHub.
+	const gitlab = setup();
+	try {
+		gitlab.prepared();
+		gitlab.g("config", "remote.origin.url", "https://gitlab.com/acme/pi-sandbox.git");
+		gitlab.g("config", `url.${gitlab.remote}.insteadOf`, "https://gitlab.com/acme/pi-sandbox.git");
+		refused(gitlab.release(["tag", "0.3.0"]), /not a GitHub repository/);
+		assert.equal(gitlab.g("tag", "--list", "v0.3.0"), "");
+	} finally {
+		gitlab.cleanup();
+	}
+	// No Unreleased heading to release.
+	const noHeading = setup();
+	try {
+		const file = path.join(noHeading.work, "CHANGELOG.md");
+		fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("## Unreleased", "## Later"));
+		noHeading.g("commit", "-qam", "no unreleased heading");
+		noHeading.g("push", "-q", "origin", "main");
+		refused(noHeading.release(["prepare", "0.3.0"]), /no "## Unreleased" section/);
+		assert.equal(noHeading.g("rev-parse", "--abbrev-ref", "HEAD"), "main");
+	} finally {
+		noHeading.cleanup();
+	}
+});
+
+test("resuming a published tag whose commit has no notes refuses before creating a release", () => {
+	const t = setup();
+	try {
+		const sha = t.prepared();
+		// Publish a tag by hand at a commit whose CHANGELOG has no 0.3.0 section.
+		t.g("tag", "-a", "v0.3.0", "-m", "x", `${sha}~1`);
+		t.g("push", "-q", "--no-follow-tags", "origin", "refs/tags/v0.3.0");
+		refused(t.release(["publish", "0.3.0"]), /no non-empty 0\.3\.0 section/);
+		assert.equal(t.ghCalls().filter((a) => a[0] === "release" && a[1] === "create").length, 0, "no release created");
+	} finally {
+		t.cleanup();
 	}
 });
