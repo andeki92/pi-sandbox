@@ -339,14 +339,16 @@ test("grep matches at the end of a line in CRLF and LF files alike", async () =>
 });
 
 test("a file rg cannot read keeps the matches from the rest, and says so", async () => {
-	const { dir } = workspace();
+	const { dir, write } = workspace();
 	const partial = await executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "enum ProposalKind {}", literal: true });
 	assert.equal(text(partial), "src/app.ts:2: enum ProposalKind {}\n\n[Some files could not be searched: rg: ./locked: Permission denied]");
 	// A read error is kept when grep also stops at its limit.
-	const both = text(await executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "ProposalKind", limit: 1 }));
+	// One file with several matches, so which file rg's threads report first doesn't matter.
+	write("many.txt", "hit\n".repeat(5));
+	const both = text(await executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "^hit$", limit: 1 }));
 	assert.equal(
 		both,
-		"src/app.ts:2: enum ProposalKind {}\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]\n\n[Some files could not be searched: rg: ./locked: Permission denied]",
+		"many.txt:1: hit\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]\n\n[Some files could not be searched: rg: ./locked: Permission denied]",
 	);
 	// With nothing found, the error is the result.
 	await assert.rejects(executeGuestGrep(guest(dir, { vm: localVm({ rgExit: 2 }) }), { pattern: "absent" }), /Permission denied/);
