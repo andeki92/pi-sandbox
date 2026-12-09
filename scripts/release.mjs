@@ -257,7 +257,8 @@ function publish(version) {
 		section = notesFromTag();
 		// Only this tag: push.followTags would also publish any other unpublished
 		// annotated tag reachable from it, and published tags can never be removed.
-		git("push", "--quiet", "--no-follow-tags", "origin", `refs/tags/${t}`);
+		// The explicit destination keeps a remote.origin.push mapping from renaming it.
+		git("push", "--quiet", "--no-follow-tags", "origin", `refs/tags/${t}:refs/tags/${t}`);
 	}
 	const notes = path.join(fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "release-")), "notes.md");
 	fs.writeFileSync(notes, `${section}\n`);

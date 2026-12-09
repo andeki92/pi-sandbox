@@ -517,3 +517,18 @@ test("resuming a published tag whose commit has no notes refuses before creating
 		t.cleanup();
 	}
 });
+
+test("publish names the tag's destination, so a push mapping can't rename it", () => {
+	const t = setup();
+	try {
+		t.prepared();
+		t.g("config", "remote.origin.push", "refs/tags/*:refs/tags/archive/*");
+		assert.equal(t.release(["tag", "0.3.0"]).code, 0);
+		const r = t.release(["publish", "0.3.0"]);
+		assert.equal(r.code, 0, r.out);
+		const remoteTags = sh(t.tmp, "git", ["--git-dir", t.remote, "tag", "--list"]).split("\n");
+		assert.deepEqual(remoteTags.sort(), ["v0.2.0", "v0.3.0"]);
+	} finally {
+		t.cleanup();
+	}
+});
