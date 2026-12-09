@@ -432,6 +432,27 @@ printf '%s\n' "$TP_OUT"
 pass=$((pass + $(grep -c '^PASS:' <<<"$TP_OUT" || true)))
 fail=$((fail + $(grep -c '^FAIL:' <<<"$TP_OUT" || true)))
 
+printf '\n=== 3c. Guest grep and find honour .gitignore (scripted model) ===\n'
+# A gitignored directory of 20k files, each holding the needle, and one real hit.
+SEARCH_WS="$WORK_TMP/search-repo"
+mkdir -p "$SEARCH_WS/src"
+git -C "$SEARCH_WS" init -q
+printf 'ignored/\n' > "$SEARCH_WS/.gitignore"
+printf 'SEARCH_NEEDLE\n' > "$SEARCH_WS/src/real.ts"
+printf 'notes\n' > "$SEARCH_WS/src/notes.txt"
+for d in $(seq 200); do
+  mkdir -p "$SEARCH_WS/ignored/$d"
+  for f in $(seq 100); do printf 'SEARCH_NEEDLE\n' > "$SEARCH_WS/ignored/$d/$f.txt"; done
+done
+set +e
+GS_OUT="$(cd "$SEARCH_WS" && PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG_DIR="$TP_CFG" \
+  PI_USAGE_LOG_PATH="$WORK_TMP/usage-search.jsonl" \
+  node "$ROOT/test/guest-search.mjs" "$(command -v pi)" "$SEARCH_WS" 2>&1)"
+set -e
+printf '%s\n' "$GS_OUT"
+pass=$((pass + $(grep -c '^PASS:' <<<"$GS_OUT" || true)))
+fail=$((fail + $(grep -c '^FAIL:' <<<"$GS_OUT" || true)))
+
 printf '\n=== 4. Installed setup (%s) ===\n' "$REAL_AGENT_DIR"
 if node - "$REAL_AGENT_DIR/settings.json" <<'NODE'
 import fs from "node:fs";

@@ -12,7 +12,7 @@ Runs on Linux x86_64 and WSL2 (KVM) and on Apple Silicon Macs (Hypervisor.framew
 
 ## How it works
 
-Pi itself stays on the host: your terminal, provider logins, sessions and extensions. The `sandbox` extension re-registers Pi's built-in `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` tools and `!` commands under the same names. Each call then executes in the VM instead, with the project mounted at `/workspace`. Everything else goes through one gate:
+Pi itself stays on the host: your terminal, provider logins, sessions and extensions. The `sandbox` extension re-registers Pi's built-in `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` tools and `!` commands under the same names. Each call then executes in the VM instead, with the project mounted at `/workspace`. `grep` and `find` run the image's ripgrep, so they honour `.gitignore` as on the host, and need the `pi-sandbox` image. Everything else goes through one gate:
 
 | Layer | What it enforces |
 |---|---|

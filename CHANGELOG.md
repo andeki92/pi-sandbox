@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Guest `grep` and `find` run ripgrep in the VM instead of walking every file through the file API. They honour `.gitignore` as Pi's host tools do and skip `.git`, so a search no longer reads gitignored trees such as worktrees or build output (#6).
+- On an image without ripgrep (the `alpine-base` fallback), guest `grep` and `find` fail with an error naming `pi-sandbox build-image` instead of walking the tree.
+
+### Added
+- `pi-sandbox verify` checks that guest `grep` and `find` return nothing from a large gitignored directory and finish within 30 s.
+
 ## [0.2.0] - 2026-12-09
 
 Moved out of andeki92/dotfiles into its own repository (history kept).
