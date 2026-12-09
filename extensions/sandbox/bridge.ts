@@ -195,6 +195,9 @@ export async function handleBridgeRequest(request: Request, ctx: BridgeContext):
 				resolve({ code, stdout: stdout as Buffer, stderr: Buffer.concat([stderr as Buffer, extra]) });
 			},
 		);
+		// A command that exits without reading stdin closes the pipe: EPIPE here must not
+		// become an unhandled error in the Pi process.
+		child.stdin?.on("error", () => {});
 		child.stdin?.end(stdin);
 	});
 	return json(200, {

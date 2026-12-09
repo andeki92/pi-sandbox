@@ -84,7 +84,7 @@ test("the bridge refuses unconfigured commands, other subcommands, and cwds outs
 test("non-zero exits come back as exit codes, not errors", () =>
 	withWorkspace(async (ws) => {
 		const ctx = { commands: [{ name: "false", path: "/usr/bin/false", timeoutSeconds: 10 }], guestWorkspace: "/workspace", hostWorkspace: ws, hostEnv: process.env };
-		const r = await decode(await handleBridgeRequest(post({ name: "false", args: [], cwd: "/workspace" }), ctx));
+		const r = await decode(await handleBridgeRequest(post({ name: "false", args: [], cwd: "/workspace", stdin: Buffer.alloc(256 * 1024, 120).toString("base64") }), ctx));
 		assert.equal(r.exitCode, 1);
 	}));
 
