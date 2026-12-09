@@ -13,6 +13,7 @@ import {
 	guestFindOps,
 	matchesFindPattern,
 	RG_MISSING_MESSAGE,
+	rgGrepArgs,
 	runGuestRg,
 } from "./guest-ops.ts";
 
@@ -165,6 +166,11 @@ test("grep maps literal, ignoreCase, glob and context onto rg", async () => {
 	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts" })), "app.ts:2: enum ProposalKind {}");
 });
 
+test("rg stops reading a file one match past the limit", () => {
+	const args = rgGrepArgs({ pattern: "x" }, ".", true, 2);
+	assert.deepEqual(args.slice(args.indexOf("--max-count"), args.indexOf("--max-count") + 2), ["--max-count", "3"]);
+});
+
 test("grep stops at the limit and says so", async () => {
 	const { dir, write } = workspace();
 	write("many.txt", "hit\n".repeat(50));
@@ -230,6 +236,17 @@ test("stopping early and aborting both kill rg in the guest", async () => {
 		// The deadline lets go of the kill exec too, not only of the search.
 		if (kill === "hang") assert.equal(vm.killCutOff, true);
 	}
+});
+
+test("a kill still pending when rg exits on its own is let go, without waiting for the deadline", async () => {
+	const { dir, write } = workspace();
+	write("big.txt", "line\n".repeat(20_000));
+	const vm = localVm({ kill: "hang" });
+	const opts = { cwd: dir, env: { PATH: GUEST_PATH }, stopGraceMs: 60_000 };
+	const started = Date.now();
+	assert.equal((await runGuestRg(vm, ["--no-filename", ".", "big.txt"], opts, () => false)).stopped, true);
+	assert.equal(vm.killCutOff, true);
+	assert.ok(Date.now() - started < 30_000);
 });
 
 test("the kill is the guest shell's builtin, never a same-name host-command shim on PATH", async () => {
@@ -394,4 +411,7 @@ test("find stops rg when its call is aborted", async () => {
 	const controller = new AbortController();
 	controller.abort();
 	await assert.rejects(guestFindOps(guest(dir), controller.signal).glob("*", dir, { ignore: [], limit: 10 }), /Operation aborted/);
+	// A file as the search root never reaches rg, so it checks the signal itself.
+	const file = path.join(dir, "src/app.ts");
+	await assert.rejects(guestFindOps(guest(dir), controller.signal).glob("*", file, { ignore: [], limit: 10 }), /Operation aborted/);
 });

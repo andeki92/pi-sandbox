@@ -272,6 +272,8 @@ export async function runGuestRg(
 		return { exitCode, stderr, stopped };
 	} finally {
 		clearTimeout(deadline);
+		// rg may have exited on its own while the kill was still on its way: stop waiting on it.
+		killCutOff.abort();
 		signal?.removeEventListener("abort", requestStop);
 	}
 }
@@ -307,7 +309,7 @@ function normalizeGrepGlob(glob: string): string {
  * precedence over .gitignore and the .git exclusion ("**" would search both), so
  * executeGuestGrep applies it to what rg returns instead.
  */
-export function rgGrepArgs(params: GrepToolInput, target: string, insideGitRepo = true): string[] {
+export function rgGrepArgs(params: GrepToolInput, target: string, insideGitRepo = true, limit = DEFAULT_GREP_LIMIT): string[] {
 	// --crlf: "$" matches before a CRLF too, as the file walk this replaced did.
 	const args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden", "--crlf", "--glob", "!.git"];
 	if (!insideGitRepo) args.push("--no-require-git");
@@ -317,6 +319,10 @@ export function rgGrepArgs(params: GrepToolInput, target: string, insideGitRepo 
 	if (glob?.startsWith("!")) args.push("--glob", glob);
 	const context = grepContext(params);
 	if (context > 0) args.push("--context", String(context));
+	// rg buffers a file's output until the file is done, so a file with many matches would
+	// be read to the end before the collector could stop it. One match past the limit is
+	// all the collector needs to know there are more; rg keeps that match's trailing context.
+	args.push("--max-count", String(limit + 1));
 	args.push("--", params.pattern, target);
 	return args;
 }
@@ -453,8 +459,9 @@ export async function executeGuestGrep(
 		const matches = matchesToolGlob(path.posix.basename(searchPath), searchPath, excluding ? glob.slice(1) : glob, false);
 		if (matches === excluding) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
 	}
+	const limit = Math.max(1, Math.floor(params.limit ?? DEFAULT_GREP_LIMIT));
 	const collector = createRgGrepCollector({
-		limit: Math.max(1, Math.floor(params.limit ?? DEFAULT_GREP_LIMIT)),
+		limit,
 		context: grepContext(params),
 		formatPath: (rgPath) => {
 			if (isDirectory) {
@@ -470,7 +477,7 @@ export async function executeGuestGrep(
 	// rg roots --glob at its own cwd, so a directory search runs inside it and searches ".".
 	const run = await runGuestRg(
 		vm,
-		rgGrepArgs(params, isDirectory ? "." : searchPath, await insideGitRepo(vm, cwd)),
+		rgGrepArgs(params, isDirectory ? "." : searchPath, await insideGitRepo(vm, cwd), limit),
 		{ cwd, env: g.guestEnv, signal, rgPath: g.rgPath },
 		collector.onLine,
 	);
@@ -551,7 +558,9 @@ export function guestFindOps(
 			// Pi resolves `cwd` against the session's host directory and relativizes absolute
 			// results against it, so results are relative to the root: guest paths would not be.
 			const root = toGuestPath(localCwd, guestWorkspace, cwd, realLocalCwd, skillMounts);
-			if (!(await vm.fs.stat(root)).isDirectory()) {
+			if (signal?.aborted) throw new Error("Operation aborted");
+			if (!(await vm.fs.stat(root, { signal })).isDirectory()) {
+				if (signal?.aborted) throw new Error("Operation aborted");
 				const name = path.posix.basename(root);
 				return matchesFindPattern(name, root, pattern) ? [name] : [];
 			}
