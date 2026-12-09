@@ -15,6 +15,8 @@ TEAM_PKG_DIR="${PI_TEAM_PACKAGE_DIR:-$XDG_DATA/pi-team-package}"
 BIN_DIR="${PI_BIN_DIR:-$REAL_HOME/.local/bin}"
 
 export PATH="$BIN_DIR:$PATH"
+# Run from inside `pi-unsafe`, every check would inherit the escape hatch.
+unset PI_SANDBOX_UNSAFE
 
 command -v pi >/dev/null 2>&1 || { echo "FAIL: pi not found on PATH (run ./scripts/pi-bootstrap.sh first)" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "FAIL: node not found on PATH" >&2; exit 1; }
@@ -52,15 +54,16 @@ FAIL_OUT="$(
   cd "$WORKSPACE" && \
   PI_CODING_AGENT_DIR="$AGENT_DIR" \
   PI_SANDBOX_KVM_DEVICE="/nonexistent/kvm-device" \
+  PI_SANDBOX_HV_SUPPORT=0 \
   PI_USAGE_LOG_PATH="$USAGE_LOG.failtest" \
   pi --mode rpc --no-session </dev/null 2>&1
 )"
 FAIL_RC=$?
 set -e
 if [[ $FAIL_RC -ne 0 ]] && grep -qiE 'FATAL|Hardware virtualization required|Refusing to fall back' <<<"$FAIL_OUT"; then
-  ok "pi refuses to start when KVM prerequisite is unavailable (exit $FAIL_RC)"
+  ok "pi refuses to start when hardware virtualization (KVM / Hypervisor.framework) is unavailable (exit $FAIL_RC)"
 else
-  bad "pi did not fail closed on missing KVM (exit $FAIL_RC): $FAIL_OUT"
+  bad "pi did not fail closed on missing hardware virtualization (exit $FAIL_RC): $FAIL_OUT"
 fi
 
 set +e
@@ -411,12 +414,25 @@ else
   bad "usage.jsonl was not created at $USAGE_LOG"
 fi
 
-printf '\n=== 6. Verify pi-self-update refuses drift past repo pin ===\n'
-UPDATE_OUT="$(pi-self-update @earendil-works/pi-coding-agent 9.9.9 @earendil-works/pi-coding-agent@9.9.9 2>&1)"
-if grep -q 'Pi is pinned to' <<<"$UPDATE_OUT"; then
-  ok "pi-self-update keeps Pi pinned when upstream offers a newer version"
+printf '\n=== 6. Verify updates keep the sandboxed launcher ===\n'
+if grep -q 'preflight.mjs' "$AGENT_DIR/bin/pi" 2>/dev/null; then
+  ok "managed launcher ($AGENT_DIR/bin/pi) runs the sandbox preflight"
 else
-  bad "pi-self-update unexpected output: $UPDATE_OUT"
+  bad "managed launcher lacks the sandbox preflight (Pi's stock updater replaced it?): run pi-self-update --sync"
+fi
+if grep -q 'pi-self-update' "$AGENT_DIR/settings.json" 2>/dev/null; then
+  ok "settings.json routes pi update through pi-self-update"
+else
+  bad "settings.json selfUpdateCommand is not pi-self-update, so pi update would drop the sandbox preflight"
+fi
+set +e
+UPDATE_OUT="$(pi-self-update --version 'not-a-version' 2>&1)"
+UPDATE_RC=$?
+set -e
+if [[ $UPDATE_RC -ne 0 ]] && grep -q 'invalid Pi version' <<<"$UPDATE_OUT"; then
+  ok "pi-self-update rejects a malformed version"
+else
+  bad "pi-self-update accepted a malformed version (exit $UPDATE_RC): $UPDATE_OUT"
 fi
 
 printf '\n=== Summary: %d passed, %d failed ===\n' "$pass" "$fail"

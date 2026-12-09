@@ -45,9 +45,10 @@ TEAM_PKG_DIR="${PI_TEAM_PACKAGE_DIR:-$XDG_DATA/pi-team-package}"
 SELF_UPDATE_BIN="$BIN_DIR/pi-self-update"
 [[ -x "$SELF_UPDATE_BIN" ]] || SELF_UPDATE_BIN="$DOTFILES_ROOT/config/pi/.local/bin/pi-self-update"
 
-# 3. Install/sync pinned Pi version via official installer release lockfiles
-log "Syncing pinned Pi binary..."
-"$SELF_UPDATE_BIN" --sync --pin-file "$TEAM_PKG_DIR/pi-pin.json"
+# 3. Install the latest Pi via official installer release lockfiles (keeps the
+# current one when it is already the latest) and write the sandboxed launcher.
+log "Syncing Pi to the latest release..."
+"$SELF_UPDATE_BIN" --sync
 
 # 4. Install runtime dependencies for the local team package (Gondolin + optional krun runner)
 log "Installing team package dependencies (npm ci --ignore-scripts --include=optional)..."
@@ -241,17 +242,40 @@ else
 fi
 
 # 8. Build custom Gondolin guest image (pi-sandbox:latest with git, gh, ripgrep, jq) if build tools exist
+# Homebrew's e2fsprogs is keg-only (never linked onto PATH), so look in its prefix too.
+if command -v brew >/dev/null 2>&1; then
+  e2fs_prefix="$(brew --prefix e2fsprogs 2>/dev/null || true)"
+  [[ -n "$e2fs_prefix" && -d "$e2fs_prefix/sbin" ]] && export PATH="$e2fs_prefix/sbin:$PATH"
+fi
 if [[ -x "$SCRIPT_DIR/pi-build-image.sh" ]]; then
   if command -v cpio >/dev/null 2>&1 && command -v lz4 >/dev/null 2>&1 && \
      { command -v mke2fs >/dev/null 2>&1 || command -v mkfs.ext4 >/dev/null 2>&1 || [[ -x /usr/sbin/mke2fs ]]; }; then
     log "Ensuring custom Gondolin image (pi-sandbox:latest with git, gh, ripgrep, jq) is built..."
     "$SCRIPT_DIR/pi-build-image.sh"
   else
-    warn "Skipping custom Gondolin image build (install cpio, lz4, e2fsprogs then run ./scripts/pi-build-image.sh for git + gh inside KVM)."
+    warn "Skipping custom Gondolin image build (install cpio, lz4, e2fsprogs then run ./scripts/pi-build-image.sh for git + gh inside the VM)."
   fi
 fi
 
-# 9. KVM: Gondolin's krun backend needs /dev/kvm, readable and writable, and
+# 9. Hardware virtualization. macOS: Gondolin's krun backend runs on
+# Hypervisor.framework through a runner binary signed with the
+# com.apple.security.hypervisor entitlement; pi refuses to start without either.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ "$(sysctl -n kern.hv_support 2>/dev/null)" == 1 ]]; then
+    log "Hypervisor check: Hypervisor.framework is available (Gondolin krun ready)."
+  else
+    warn "Hypervisor.framework is unavailable (kern.hv_support != 1), so pi won't start."
+    warn "  Inside a macOS VM, turn on nested virtualization. Until then: pi-unsafe."
+  fi
+  runner="$TEAM_PKG_DIR/node_modules/@earendil-works/gondolin-krun-runner-darwin-$(uname -m)/bin/gondolin-krun-runner"
+  if [[ ! -x "$runner" ]]; then
+    warn "Gondolin krun runner missing at $runner (Intel Macs have none: set vmm = \"qemu\" in ~/.config/sandbox.local.toml)."
+  elif ! codesign -d --entitlements - "$runner" 2>/dev/null | grep -q com.apple.security.hypervisor; then
+    warn "Gondolin krun runner lacks the com.apple.security.hypervisor entitlement, so VMs won't boot."
+  fi
+fi
+
+# Linux: Gondolin's krun backend needs /dev/kvm, readable and writable, and
 # pi itself refuses to start without it. What Linux can fix is fixed here
 # (the group); what it can't (nested virtualization) is explained.
 if [[ "$(uname -s)" == "Linux" ]]; then

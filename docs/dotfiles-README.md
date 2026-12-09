@@ -1,6 +1,6 @@
 # pi — Pi Coding Agent Baseline (Sandbox, Distribution, Usage Insights)
 
-Baseline setup for running the [Pi coding agent](https://docs.pi.dev) (pinned to `1.7.0`) inside a fail-closed [Gondolin](https://github.com/earendil-works/gondolin) Linux micro-VM with pinned extensions, `codemode` enabled by default, and metadata-only usage telemetry.
+Baseline setup for running the [Pi coding agent](https://docs.pi.dev) (tracking the latest release) inside a fail-closed [Gondolin](https://github.com/earendil-works/gondolin) Linux micro-VM with pinned extensions, `codemode` enabled by default, and metadata-only usage telemetry.
 
 > Files under `config/pi/` are stowed into `~/.config/sandbox.toml` and `~/.local/` (`~/.local/bin/` and `~/.local/share/pi-team-package/`). `~/.pi/agent/` is intentionally **not** stowed so Pi's credentials (`auth.json`), sessions, trust store (`trust.json`), and managed releases never land in `.dotfiles`.
 
@@ -15,13 +15,13 @@ config/pi/
 │   └── sandbox.toml                        # Default sandbox config (~/.config/sandbox.toml)
 └── .local/
     ├── bin/
-    │   ├── pi-self-update                  # Pinned self-update wrapper (PI_SELF_UPDATE_COMMAND / selfUpdateCommand)
+    │   ├── pi-self-update                  # Self-update wrapper: latest Pi + sandboxed launcher (PI_SELF_UPDATE_COMMAND / selfUpdateCommand)
     │   └── pi-usage-report                 # Summarises usage.jsonl metadata
     └── share/
         └── pi-team-package/                # Self-contained Pi package (liftable to its own git repo unchanged)
             ├── package.json
             ├── package-lock.json
-            ├── pi-pin.json                 # Single source of truth for Pi + third-party package versions
+            ├── pi-pin.json                 # Third-party package pins (Pi itself is not pinned)
             ├── CHANGELOG.md
             ├── extensions/
             │   ├── gondolin-sandbox/       # Fail-closed micro-VM tool router + sandbox.toml policy loader
@@ -45,7 +45,7 @@ scripts/
 ## Install (Fresh WSL2 User)
 
 ### Prerequisites
-1. **Nested virtualization + `/dev/kvm` access** (for Gondolin's hardware-accelerated `krun` backend — no QEMU installation required on Linux x86_64). `scripts/pi-bootstrap.sh` adds you to the group that owns `/dev/kvm` (one sudo prompt) and says how to restart; if `/dev/kvm` doesn't exist, it says how to turn nested virtualization on. By hand:
+1. **Nested virtualization + `/dev/kvm` access** (for Gondolin's hardware-accelerated `krun` backend — no QEMU installation required on Linux x86_64). `scripts/pi-bootstrap.sh` adds you to the group that owns `/dev/kvm` (one sudo prompt) and says how to restart; if `/dev/kvm` doesn't exist, it says how to turn nested virtualization on. (On macOS it checks `kern.hv_support` and the runner's hypervisor entitlement instead.) By hand:
    ```bash
    sudo usermod -aG kvm "$USER"
    # Then start a fresh WSL login (if using herdr, restart the server from a
@@ -55,7 +55,18 @@ scripts/
    *(Optional)* Installing `qemu-utils` or `qemu-system-x86` enables writable copy-on-write rootfs mounted at `/workspace`. Without `qemu-img`, Gondolin uses `krun` with a read-only rootfs, writable tmpfs `/tmp` + `/root`, and mounts the project at `/tmp/workspace` (boot + first exec ~370 ms on WSL2).
 2. **Node.js >= 22.19**, `curl`, `stow` (installed via `mise` / `brew` in dotfiles).
 
-### Bootstrap
+## Install (macOS, Apple Silicon)
+
+Same sandbox, different hypervisor: Gondolin's `krun` backend runs on Apple's **Hypervisor.framework** through `@earendil-works/gondolin-krun-runner-darwin-arm64`, a runner binary signed with the `com.apple.security.hypervisor` entitlement. There is no `/dev/kvm`, no group to join, and no QEMU to install. The guest is an `aarch64` build of the same Alpine image (`pi-build-image.sh` passes `--arch` from `uname -m`, overriding `arch` in `build-config.json`), built natively.
+
+### Prerequisites
+1. **Hypervisor.framework**: `sysctl -n kern.hv_support` prints `1` on any Apple Silicon Mac (a macOS VM needs nested virtualization). The preflight checks it in place of `/dev/kvm`.
+2. **Image-build tools**: `e2fsprogs` and `lz4` from the Brewfile's `agents` role; `cpio` ships with macOS. Homebrew's `e2fsprogs` is keg-only; both pi scripts find `mke2fs` through `brew --prefix e2fsprogs`.
+3. **Node.js >= 22.19**, `curl`, `stow`, as on Linux.
+
+Then run the same bootstrap and verify steps below. Two macOS-only additions to the workspace guard: Pi refuses to mount `/Volumes/...` (external drives, the `/mnt/c` analogue) or anything overlapping `~/Library` (Keychains, browser cookies, app data). Intel Macs have no krun runner: set `vmm = "qemu"` in `~/.config/sandbox.local.toml` and `brew install qemu`.
+
+## Bootstrap (all platforms)
 From the dotfiles repo root:
 
 ```bash
@@ -65,14 +76,14 @@ stow -R pi zsh
 
 `scripts/pi-bootstrap.sh` is idempotent and:
 1. Stows `config/pi` (`~/.config/sandbox.toml`, `~/.local/bin/pi-self-update`, `~/.local/bin/pi-usage-report`, `~/.local/share/pi-team-package`).
-2. Installs pinned Pi `1.7.0` using Pi's official release lockfiles (`https://pi.dev/api/installer/releases/1.7.0/package{,-lock}.json`) into `~/.pi/agent/install/`.
+2. Installs the latest Pi (`https://pi.dev/api/latest-version`) using Pi's official release lockfiles (`https://pi.dev/api/installer/releases/<version>/package{,-lock}.json`) into `~/.pi/agent/install/`, and writes the sandboxed launcher `~/.pi/agent/bin/pi`.
 3. Installs the team package's runtime dependencies (`npm ci --ignore-scripts --include=optional`).
 4. Links `~/.pi/agent/AGENTS.md` and merges `~/.pi/agent/settings.json` (`defaultProjectTrust: "ask"`, `defaultTools: ["+codemode"]`, `codemode.mode: "on"`, `selfUpdateCommand`, pinned packages) without clobbering personal model/theme preferences.
 5. Writes `~/.pi/agent/extensions/subagent/config.json` with `forceTopLevelAsync: true` so `pi-subagents` never launches unsandboxed foreground children.
 6. Reconciles pinned third-party packages (`pi install`).
 7. Installs `herdr integration install pi` when `herdr` is present, and builds the `pi-sandbox:latest` guest image when `cpio`/`lz4`/`e2fsprogs` are installed.
 
-### Verify
+## Verify
 ```bash
 ./scripts/pi-sandbox-verify.sh
 ```
@@ -81,16 +92,18 @@ stow -R pi zsh
 
 ## Updating Pi & Packages
 
-Versions only move when `config/pi/.local/share/pi-team-package/pi-pin.json` (and `templates/settings.template.json`) changes:
+### Pi itself: follows upstream
+Pi is not pinned. When Pi says a release is available, run `pi update`. It routes through `pi-self-update` (via `PI_SELF_UPDATE_COMMAND` and `settings.json`'s `selfUpdateCommand`), which installs the offered release from its official lockfile and rewrites `~/.pi/agent/bin/pi`. `./scripts/pi-bootstrap.sh` does the same with the latest release.
 
-1. Edit `piVersion` or `thirdPartyPackages` in `pi-pin.json` (and review source code of any bumped third-party package first).
-2. Run:
-   ```bash
-   ./scripts/pi-bootstrap.sh
-   ```
-   Running `pi update` directly routes through `pi-self-update` (via `PI_SELF_UPDATE_COMMAND` and `settings.json`'s `selfUpdateCommand`), which refuses to jump ahead of `pi-pin.json` and only syncs to the pinned version.
+The wrapper is still needed: Pi's own updater writes a stock launcher that skips the sandbox preflight, so `selfUpdateCommand` must stay `pi-self-update` (`pi-sandbox-verify.sh` checks both). To roll back: `pi-self-update --version X.Y.Z`.
 
-### Verified Package Pin Syntax (Pi 1.7.0)
+### Third-party packages: pinned
+Package versions only move when `thirdPartyPackages` in `config/pi/.local/share/pi-team-package/pi-pin.json` (and `templates/settings.template.json`) changes, because these run on the host outside the sandbox:
+
+1. Review the source code of the new version, then edit `thirdPartyPackages` in `pi-pin.json`.
+2. Run `./scripts/pi-bootstrap.sh`.
+
+### Verified Package Pin Syntax
 - **npm**: `npm:pkg@1.2.3` or `npm:@scope/pkg@1.2.3` (exact versions stay pinned on `pi update --extensions`).
 - **git**: `git:github.com/<org>/<repo>@v1.2.3` or `@<commit-sha>` (tags and commits stay pinned).
 - **local**: `~/.local/share/pi-team-package` (loaded in-place; swap to the `git:...` URL once moved to its own repo).
@@ -101,8 +114,8 @@ Versions only move when `config/pi/.local/share/pi-team-package/pi-pin.json` (an
 
 ### Default `pi` (Sandboxed, Fail-Closed)
 Running `pi` starts a Gondolin micro-VM with:
-- **Mandatory pre-launch fail-closed check**: Both the managed launcher (`~/.pi/agent/bin/pi`, generated by `pi-self-update`) and the zsh launcher (`config/zsh/.config/zsh/eager/47-ai.zsh`) execute `extensions/gondolin-sandbox/preflight.mjs` **before** exec'ing Pi. Because Pi's extension loader logs extension import errors and continues with host tools, this pre-launch check ensures Pi refuses to start (exit `2`) if `@earendil-works/gondolin` cannot import, `--no-extensions` is passed, `settings.json` omits the sandbox package, `sandbox.toml` has invalid entries, or `/dev/kvm` / the krun runner / QEMU binary is missing. Bypassed only for `pi-unsafe` (`PI_SANDBOX_UNSAFE=1`) or non-session CLI commands (`pi list`, `pi install`, `pi update`, `pi auth`, etc.).
-- **Workspace guard**: Refuses to start from `/`, `$HOME`, `/mnt/c`, or any directory overlapping `~/.kube`, `~/.oci`, `~/.ssh`, or `~/.pi`.
+- **Mandatory pre-launch fail-closed check**: Both the managed launcher (`~/.pi/agent/bin/pi`, generated by `pi-self-update`) and the zsh launcher (`config/zsh/.config/zsh/eager/47-ai.zsh`) execute `extensions/gondolin-sandbox/preflight.mjs` **before** exec'ing Pi. Because Pi's extension loader logs extension import errors and continues with host tools, this pre-launch check ensures Pi refuses to start (exit `2`) if `@earendil-works/gondolin` cannot import, `--no-extensions` is passed, `settings.json` omits the sandbox package, `sandbox.toml` has invalid entries, or `/dev/kvm` / the krun runner / QEMU binary is missing (on macOS: Hypervisor.framework, `kern.hv_support`, instead of `/dev/kvm`). Bypassed only for `pi-unsafe` (`PI_SANDBOX_UNSAFE=1`) or non-session CLI commands (`pi list`, `pi install`, `pi update`, `pi auth`, etc.).
+- **Workspace guard**: Refuses to start from `/`, `$HOME`, `/mnt/...`, `/Volumes/...`, or any directory overlapping `~/.kube`, `~/.oci`, `~/.ssh`, `~/.pi`, or `~/Library`.
 - **Filesystem**: The current project directory is mounted read-write at `/workspace` (or `/tmp/workspace` on stock `alpine-base` without `qemu-img`). Trusted skill directories loaded by Pi outside the project (such as `skills/sandbox-pr-workflow`) are mounted **read-only** (`ReadonlyProvider`) under `/tmp/pi-skills/...` with path translation so models can read `SKILL.md` and supporting files inside the sandbox without any general host-read fallback. Host `~/.kube`, `~/.oci`, `~/.ssh`, `~/.pi/agent`, `/mnt/c`, and WSL interop binaries (`powershell.exe`, `cmd.exe`) do not exist in the guest.
 - **Environment scrubbing**: Strictly allowlisted guest env (`HOME=/root`, `USER=root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `TERM`, `LANG`, `LC_ALL`, optional `COLORTERM`/`NO_COLOR`/`CI`). All `OCI_*`, `KUBECONFIG`, cloud, SSH, git token, provider key, and `WSL*` variables are dropped.
 - **Network egress policy (default-deny)**: Enforced on the host by Gondolin's `createHttpHooks`:
@@ -222,7 +235,7 @@ Written locally as append-only JSONL (`0600`) to `${XDG_STATE_HOME:-~/.local/sta
   "durationMs": 252000,
   "sessionId": "uuid-or-ephemeral",
   "repoName": "payments-service",
-  "piVersion": "1.7.0",
+  "piVersion": "1.8.0",
   "teamPackageVersion": "0.1.0",
   "mode": "tui",
   "startReason": "startup",
@@ -280,6 +293,6 @@ pi-usage-report --json       # Machine-readable JSON
 - [ ] **Enforce subagent sandboxing**: Pin custom agent definitions in `pi-subagents` so no agent can set `extensions: []` and drop Gondolin; consider `runnerLaunchers` for OS-level containment of background subagents.
 - [ ] **Wire OTLP/HTTP collector**: Implement an async batched OTLP/HTTP exporter inside `exportUsageEvent()` in `extensions/usage-insights/schema.ts` pointing at the internal software-factory OpenTelemetry Collector (with opt-out/offline buffering and schema version validation).
 - [ ] **Enterprise Pi model routing & auth**: Configure corporate LLM proxy/gateway in `models.json` or an org provider extension (`pi.registerProvider`) so developers authenticate via SSO instead of personal API keys.
-- [ ] **Renovate / Dependabot pin workflow**: Automate PRs against `pi-pin.json` with a 7-day release-age cooldown and mandatory source review for third-party Pi extensions before bumping pins.
-- [ ] **Workstation provisioning (WSL2 / macOS)**: Add `usermod -aG kvm` (and optional `qemu-utils`) to the org WSL2 image/setup script; on Apple Silicon Macs, Gondolin's `krun` backend works out of the box with no extra hypervisor config.
+- [ ] **Renovate / Dependabot pin workflow**: Automate PRs against `pi-pin.json` with a 7-day release-age cooldown and mandatory source review for third-party Pi extensions before bumping pins. (Pi itself tracks upstream through `pi update`; an org rollout may want a cooldown there too.)
+- [ ] **Workstation provisioning (WSL2 / macOS)**: Add `usermod -aG kvm` (and optional `qemu-utils`) to the org WSL2 image/setup script; on Apple Silicon Macs, Gondolin's `krun` backend works out of the box on Hypervisor.framework (see Install (macOS)); only `e2fsprogs` + `lz4` are needed to build the image.
 - [ ] **Audit `pi-unsafe` usage**: Alert/review `sandbox.escapeHatchUsed: true` trends in the software-factory dashboard to identify workflow gaps that force engineers out of the sandbox.

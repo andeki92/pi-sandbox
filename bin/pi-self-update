@@ -1,47 +1,50 @@
 #!/usr/bin/env bash
-# Wrapper for Pi's self-update (`PI_SELF_UPDATE_COMMAND` / `selfUpdateCommand`)
-# and pinned managed installer used by `scripts/pi-bootstrap.sh`.
+# Pi's self-update command (`PI_SELF_UPDATE_COMMAND` / `selfUpdateCommand`)
+# and the managed installer `scripts/pi-bootstrap.sh` runs.
 #
-# Ensures Pi versions only move when `piVersion` in pi-pin.json moves.
-# Uses Pi's official release API manifests (`package.json` + `package-lock.json`)
-# to create the exact managed-install layout under `~/.pi/agent/install/`.
+# Pi follows upstream: `pi update` passes the release pi.dev offers, and
+# `--sync` installs the latest (https://pi.dev/api/latest-version). What this
+# wrapper adds over Pi's own updater is the managed launcher it writes at
+# ~/.pi/agent/bin/pi, which runs the Gondolin sandbox preflight before Pi;
+# Pi's stock launcher would not. Installs use Pi's official release manifests
+# (`package.json` + `package-lock.json`) under `~/.pi/agent/install/`.
 
 set -euo pipefail
 
 PI_PACKAGE="@earendil-works/pi-coding-agent"
 PI_INSTALLER_API_BASE="${PI_INSTALLER_API_BASE:-https://pi.dev/api/installer/releases}"
+PI_LATEST_VERSION_URL="${PI_LATEST_VERSION_URL:-https://pi.dev/api/latest-version}"
 AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 MANAGED_ROOT="$AGENT_DIR/install"
-XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
-TEAM_PKG_DIR="${PI_TEAM_PACKAGE_DIR:-$XDG_DATA/pi-team-package}"
-PIN_FILE="${PI_PIN_FILE:-$TEAM_PKG_DIR/pi-pin.json}"
 BIN_DIR="${PI_BIN_DIR:-$HOME/.local/bin}"
 
-MODE="update"
 FORCE=0
+REQUESTED_VERSION=""
 OFFERED_VERSION=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --sync)
-      MODE="sync"
+      # Install the latest release (also the default when no version is given).
       shift
       ;;
     --force)
       FORCE=1
       shift
       ;;
-    --pin-file)
-      PIN_FILE="$2"
+    --version)
+      REQUESTED_VERSION="${2:-}"
       shift 2
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: pi-self-update [--sync] [--force] [--pin-file PATH] [packageName version installSpec]
+Usage: pi-self-update [--sync] [--force] [--version X.Y.Z] [packageName version installSpec]
 
-Keeps Pi pinned to the version declared in pi-pin.json.
-- Invoked by `pi update` via PI_SELF_UPDATE_COMMAND / selfUpdateCommand.
-- Invoked with `--sync` by scripts/pi-bootstrap.sh to install or align Pi to the pin.
+Installs Pi from its official release lockfile and writes the sandboxed
+managed launcher (~/.pi/agent/bin/pi).
+- `pi update` invokes it with the release pi.dev offers (selfUpdateCommand).
+- `--sync` (scripts/pi-bootstrap.sh) installs the latest release.
+- `--version X.Y.Z` installs that exact release (e.g. to roll back).
 EOF
       exit 0
       ;;
@@ -71,19 +74,26 @@ if ! node -e 'const [maj,min] = process.versions.node.split(".").map(Number); pr
   exit 1
 fi
 
-if [[ ! -f "$PIN_FILE" ]]; then
-  printf 'pi-self-update: pin file not found: %s\n' "$PIN_FILE" >&2
+TARGET_VERSION="${REQUESTED_VERSION:-$OFFERED_VERSION}"
+if [[ -z "$TARGET_VERSION" ]]; then
+  if ! TARGET_VERSION="$(curl -fsSL --max-time 15 -H 'accept: application/json' "$PI_LATEST_VERSION_URL" |
+    node -e '
+let raw = "";
+process.stdin.on("data", (c) => (raw += c));
+process.stdin.on("end", () => {
+  const data = JSON.parse(raw);
+  if (typeof data.version !== "string") throw new Error("no version in response");
+  process.stdout.write(data.version.trim());
+});
+' 2>/dev/null)"; then
+    printf 'pi-self-update: could not resolve the latest Pi version from %s\n' "$PI_LATEST_VERSION_URL" >&2
+    exit 1
+  fi
+fi
+if [[ ! "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  printf 'pi-self-update: invalid Pi version "%s"\n' "$TARGET_VERSION" >&2
   exit 1
 fi
-
-PINNED_VERSION="$(node -e '
-const fs = require("node:fs");
-const pin = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-if (typeof pin.piVersion !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(pin.piVersion)) {
-  throw new Error("invalid piVersion in pin file");
-}
-process.stdout.write(pin.piVersion);
-' "$PIN_FILE")"
 
 CURRENT_VERSION=""
 if [[ -r "$MANAGED_ROOT/current-version" ]]; then
@@ -165,6 +175,14 @@ NODE
   esac
 fi
 
+# Node.js installed by the Pi installer is not added to shell profiles, so put
+# it on PATH for pi's shebang and child processes, as Pi's stock launcher does.
+pi_node_bin=${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin
+if [ -x "$pi_node_bin/node" ]; then
+  PATH=$pi_node_bin:$PATH
+  export PATH
+fi
+
 PI_MANAGED_INSTALL_ROOT=$pi_agent_dir/install
 export PI_MANAGED_INSTALL_ROOT
 exec "$pi_release_bin" "$@"
@@ -173,17 +191,12 @@ EOF
   mv -f "$launcher_tmp" "$launcher"
 }
 
-MANAGED_RELEASE_BIN="$MANAGED_ROOT/releases/$PINNED_VERSION/node_modules/.bin/pi"
+MANAGED_RELEASE_BIN="$MANAGED_ROOT/releases/$TARGET_VERSION/node_modules/.bin/pi"
 
-if [[ "$FORCE" -eq 0 && "$CURRENT_VERSION" == "$PINNED_VERSION" && -x "$MANAGED_RELEASE_BIN" && -L "$BIN_DIR/pi" ]]; then
+if [[ "$FORCE" -eq 0 && "$CURRENT_VERSION" == "$TARGET_VERSION" && -x "$MANAGED_RELEASE_BIN" && -L "$BIN_DIR/pi" ]]; then
   # Keep the managed launcher script in sync even when the Pi version itself did not change.
   write_managed_launcher
-  if [[ "$MODE" == "update" && -n "$OFFERED_VERSION" && "$OFFERED_VERSION" != "$PINNED_VERSION" ]]; then
-    printf 'Pi is pinned to %s via %s (upstream offered %s).\n' "$PINNED_VERSION" "$PIN_FILE" "$OFFERED_VERSION"
-    printf 'To upgrade, bump "piVersion" in pi-pin.json and run: pi-self-update --sync\n'
-  else
-    printf 'Pi %s is already installed and matches the repo pin.\n' "$PINNED_VERSION"
-  fi
+  printf 'Pi %s is already installed (sandboxed launcher refreshed).\n' "$TARGET_VERSION"
   exit 0
 fi
 
@@ -203,12 +216,12 @@ STAGE_DIR="$MANAGED_ROOT/staging/install-$$-$(date +%s)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 mkdir -p "$STAGE_DIR"
 
-printf 'Installing pinned Pi %s from official release lockfile...\n' "$PINNED_VERSION"
-download_artifact "$PI_INSTALLER_API_BASE/$PINNED_VERSION/package.json" "$STAGE_DIR/package.json" "package.json"
-download_artifact "$PI_INSTALLER_API_BASE/$PINNED_VERSION/package-lock.json" "$STAGE_DIR/package-lock.json" "package-lock.json"
+printf 'Installing Pi %s from official release lockfile...\n' "$TARGET_VERSION"
+download_artifact "$PI_INSTALLER_API_BASE/$TARGET_VERSION/package.json" "$STAGE_DIR/package.json" "package.json"
+download_artifact "$PI_INSTALLER_API_BASE/$TARGET_VERSION/package-lock.json" "$STAGE_DIR/package-lock.json" "package-lock.json"
 
-# Validate downloaded release artifacts against the pinned version.
-node - "$STAGE_DIR/package.json" "$STAGE_DIR/package-lock.json" "$PI_PACKAGE" "$PINNED_VERSION" <<'NODE'
+# Validate downloaded release artifacts against the target version.
+node - "$STAGE_DIR/package.json" "$STAGE_DIR/package-lock.json" "$PI_PACKAGE" "$TARGET_VERSION" <<'NODE'
 const fs = require("node:fs");
 const [pkgPath, lockPath, piPkg, version] = process.argv.slice(2);
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
@@ -235,12 +248,12 @@ if [[ ! -x "$STAGED_BIN" ]]; then
 fi
 
 VERIFIED_VERSION="$("$STAGED_BIN" --version | head -n 1 | tr -d '[:space:]')"
-if [[ "$VERIFIED_VERSION" != "$PINNED_VERSION" ]]; then
-  printf 'pi-self-update: smoke test returned %s, expected %s\n' "$VERIFIED_VERSION" "$PINNED_VERSION" >&2
+if [[ "$VERIFIED_VERSION" != "$TARGET_VERSION" ]]; then
+  printf 'pi-self-update: smoke test returned %s, expected %s\n' "$VERIFIED_VERSION" "$TARGET_VERSION" >&2
   exit 1
 fi
 
-RELEASE_DIR="$MANAGED_ROOT/releases/$PINNED_VERSION"
+RELEASE_DIR="$MANAGED_ROOT/releases/$TARGET_VERSION"
 if [[ -d "$RELEASE_DIR" ]]; then
   rm -rf "$RELEASE_DIR"
 fi
@@ -273,7 +286,7 @@ LAUNCHER="$AGENT_DIR/bin/pi"
 
 # Activate current version and link ~/.local/bin/pi -> ~/.pi/agent/bin/pi.
 CUR_TMP="$MANAGED_ROOT/current-version.tmp.$$"
-printf '%s\n' "$PINNED_VERSION" > "$CUR_TMP"
+printf '%s\n' "$TARGET_VERSION" > "$CUR_TMP"
 mv -f "$CUR_TMP" "$MANAGED_ROOT/current-version"
 
 if [[ -e "$BIN_DIR/pi" && ! -L "$BIN_DIR/pi" ]]; then
@@ -282,4 +295,4 @@ if [[ -e "$BIN_DIR/pi" && ! -L "$BIN_DIR/pi" ]]; then
 fi
 ln -sfn "$LAUNCHER" "$BIN_DIR/pi"
 
-printf 'Installed pinned Pi %s at %s\n' "$PINNED_VERSION" "$BIN_DIR/pi"
+printf 'Installed Pi %s at %s\n' "$TARGET_VERSION" "$BIN_DIR/pi"

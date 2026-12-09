@@ -867,7 +867,7 @@ export default function (pi: ExtensionAPI) {
 					`The project working directory is mounted read-write at ${workspace}.`,
 					ghNote,
 					"Use gh-first GitHub workflows. Repository access is host-enforced for every client; an empty combined allowed_repos denies all GitHub access. GraphQL and repository discovery are blocked; use repository-scoped gh api REST calls.",
-					"Host files outside the project (~/.kube, ~/.oci, ~/.ssh, ~/.pi, /mnt/c), host environment variables, and non-allowlisted network hosts are unavailable inside the VM.",
+					"Host files outside the project (~/.kube, ~/.oci, ~/.ssh, ~/.pi, ~/Library, /mnt/c, /Volumes), host environment variables, and non-allowlisted network hosts are unavailable inside the VM.",
 				].join("\n"),
 			};
 		}

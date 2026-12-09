@@ -1,5 +1,4 @@
 {
-  "piVersion": "1.7.0",
   "thirdPartyPackages": [
     "npm:pi-web-access@0.48.0",
     "npm:pi-subagents@0.90.0",

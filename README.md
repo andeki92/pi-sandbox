@@ -10,7 +10,7 @@ Self-contained Pi package for a baseline coding-agent setup. Designed to be inst
 - `skills/sandbox-pr-workflow/` — Clone, edit, test, push, and PR workflow for the sandbox.
 - `prompts/diff-review.md` — `/diff-review` pre-PR diff review template.
 - `templates/` — Reference `AGENTS.md`, `settings.template.json` (`defaultProjectTrust: "ask"`, `codemode` enabled, pinned third-party packages), and `subagents.config.json`.
-- `pi-pin.json` — Single source of truth for the pinned Pi version and third-party package pins.
+- `pi-pin.json` — Third-party package pins. Pi itself is not pinned: it follows upstream through `pi update` / `pi-self-update`.
 
 ## Tests
 

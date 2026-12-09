@@ -260,6 +260,8 @@ test("buildTrustedSkillMounts mounts external skill dirs read-only and refuses s
 		assert.equal(isSafeReadOnlySkillDir(path.join(fakeHome, ".pi", "agent", "skills", "mine"), fakeHome), true);
 		assert.equal(isSafeReadOnlySkillDir(fakeHome, fakeHome), false);
 		assert.equal(isSafeReadOnlySkillDir("/", fakeHome), false);
+		assert.equal(isSafeReadOnlySkillDir(path.join(fakeHome, "Library", "Application Support"), fakeHome), false);
+		assert.equal(isSafeReadOnlySkillDir("/Volumes/External/skills", fakeHome), false);
 
 		const mounts = buildTrustedSkillMounts(
 			[
@@ -287,6 +289,12 @@ test("assertSafeWorkspaceDir refuses /, HOME, /mnt/c, and credential dirs", () =
 	assert.throws(() => assertSafeWorkspaceDir("/home/dev/.ssh", "/home/dev"));
 	assert.throws(() => assertSafeWorkspaceDir("/home/dev/.pi/agent", "/home/dev"));
 	assert.throws(() => assertSafeWorkspaceDir("/mnt/c/Users/dev", "/home/dev"));
+	// macOS: external volumes and ~/Library (Keychains, browser cookies, app data).
+	assert.throws(() => assertSafeWorkspaceDir("/Volumes", "/Users/dev"));
+	assert.throws(() => assertSafeWorkspaceDir("/Volumes/External/repo", "/Users/dev"));
+	assert.throws(() => assertSafeWorkspaceDir("/Users/dev/Library", "/Users/dev"));
+	assert.throws(() => assertSafeWorkspaceDir("/Users/dev/Library/Keychains", "/Users/dev"));
+	assert.doesNotThrow(() => assertSafeWorkspaceDir("/Users/dev/projects/app", "/Users/dev"));
 	assert.doesNotThrow(() => assertSafeWorkspaceDir("/home/dev/projects/app", "/home/dev"));
 });
 
@@ -483,6 +491,18 @@ test("resolveBackendConfig fails closed when KVM device or runner is missing", (
 						PI_SANDBOX_KVM_DEVICE: "/nonexistent/kvm-device",
 						PATH: "/usr/bin:/bin",
 					},
+					undefined,
+					emptyCfg,
+				),
+			/Hardware virtualization required/,
+		);
+	}
+	if (process.platform === "darwin") {
+		assert.throws(
+			() =>
+				resolveBackendConfig(
+					"/nonexistent",
+					{ PI_SANDBOX_HV_SUPPORT: "0", PATH: "/usr/bin:/bin" },
 					undefined,
 					emptyCfg,
 				),

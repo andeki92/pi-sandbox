@@ -583,6 +583,11 @@ export function isInsideHostPath(root: string, candidate: string): boolean {
 	return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
 }
 
+/** Host drive mount roots: WSL's /mnt (Windows drives) and macOS's /Volumes. */
+function isHostDrivePath(resolved: string): boolean {
+	return ["/mnt", "/Volumes"].some((root) => resolved === root || resolved.startsWith(`${root}/`));
+}
+
 export function assertSafeWorkspaceDir(
 	localCwd: string,
 	homeDir: string = os.homedir(),
@@ -596,7 +601,7 @@ export function assertSafeWorkspaceDir(
 		);
 	}
 
-	if (resolvedCwd === "/mnt" || resolvedCwd.startsWith("/mnt/")) {
+	if (isHostDrivePath(resolvedCwd)) {
 		throw new Error(
 			`Refusing to mount Windows/host drive path "${resolvedCwd}" into the Gondolin sandbox.`,
 		);
@@ -607,6 +612,8 @@ export function assertSafeWorkspaceDir(
 		path.join(resolvedHome, ".oci"),
 		path.join(resolvedHome, ".ssh"),
 		path.join(resolvedHome, ".pi"),
+		// macOS: Keychains, browser cookies, and every app's private data.
+		path.join(resolvedHome, "Library"),
 	];
 
 	for (const sensitive of sensitiveDirs) {
@@ -629,12 +636,13 @@ export function isSafeReadOnlySkillDir(
 	const resolved = path.resolve(skillDir);
 	const resolvedHome = path.resolve(homeDir);
 	if (resolved === "/" || resolved === resolvedHome) return false;
-	if (resolved === "/mnt" || resolved.startsWith("/mnt/")) return false;
+	if (isHostDrivePath(resolved)) return false;
 
 	const forbiddenExactOrSub = [
 		path.join(resolvedHome, ".kube"),
 		path.join(resolvedHome, ".oci"),
 		path.join(resolvedHome, ".ssh"),
+		path.join(resolvedHome, "Library"),
 	];
 	for (const dir of forbiddenExactOrSub) {
 		if (isInsideHostPath(dir, resolved) || isInsideHostPath(resolved, dir)) return false;
@@ -741,7 +749,7 @@ export function toGuestPath(
 		}
 
 		// Any other absolute path resolves inside the guest root, where host
-		// ~/.kube, ~/.oci, ~/.ssh, and /mnt/c do not exist.
+		// ~/.kube, ~/.oci, ~/.ssh, ~/Library, /mnt/c, and /Volumes do not exist.
 		return path.posix.resolve("/", toPosix(trimmed));
 	}
 
@@ -843,6 +851,30 @@ export function resolveBackendConfig(
 					`Hardware virtualization required: "${kvmDevice}" is missing or not readable/writable. ${hint}`,
 				);
 			}
+		}
+	}
+
+	if (process.platform === "darwin" && !allowEmulation) {
+		// macOS has no /dev/kvm: krun and QEMU (-accel hvf) both need
+		// Hypervisor.framework, which a macOS VM without nested virtualization lacks.
+		// PI_SANDBOX_HV_SUPPORT=0 can only force this check to fail (for tests).
+		let hvSupported = false;
+		if (env.PI_SANDBOX_HV_SUPPORT !== "0") {
+			try {
+				hvSupported =
+					execFileSync("/usr/sbin/sysctl", ["-n", "kern.hv_support"], {
+						encoding: "utf8",
+						stdio: ["ignore", "pipe", "ignore"],
+						timeout: 2000,
+					}).trim() === "1";
+			} catch {
+				hvSupported = false;
+			}
+		}
+		if (!hvSupported) {
+			throw new Error(
+				"Hardware virtualization required: macOS Hypervisor.framework is unavailable (sysctl kern.hv_support != 1). Inside a macOS VM, nested virtualization must be enabled.",
+			);
 		}
 	}
 
