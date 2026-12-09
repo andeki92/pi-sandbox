@@ -28,6 +28,8 @@ export interface GuestContext {
 	skillMounts: readonly ReadOnlyHostMount[];
 	shellPath: string;
 	guestEnv: Record<string, string>;
+	/** Where ripgrep is; the image's by default. */
+	rgPath?: string;
 }
 
 type TextToolResult<TDetails> = {
@@ -137,76 +139,122 @@ export const RG_MISSING_MESSAGE =
 	"ripgrep (rg) is not in the guest image, so grep and find cannot run in the sandbox. Run `pi-sandbox build-image`, or search with bash meanwhile.";
 
 /**
- * Run rg in the guest and hand each stdout line to `onLine` until it returns false.
+ * The image's ripgrep, by absolute path: a [host_commands.rg] shim in /usr/local/bin
+ * comes first on the guest PATH, and built-in search must not run on the host.
+ */
+export const GUEST_RG_PATH = "/usr/bin/rg";
+
+/**
+ * Run rg in the guest and hand each stdout record to `onRecord` until it returns false.
  *
  * Aborting a Gondolin exec only drops it on the host, and the guest process stays
  * blocked on its output. So the shell prints rg's pid first (exec keeps it), and an
  * early stop or an abort kills rg in the guest, then reads what is left until it exits.
+ * When the kill cannot be sent or fails, the exec is cut off so the caller never waits.
  */
 export async function runGuestRg(
 	vm: VM,
 	args: readonly string[],
-	options: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
-	onLine: (line: string) => boolean,
+	options: {
+		cwd: string;
+		env: Record<string, string>;
+		signal?: AbortSignal;
+		rgPath?: string;
+		/** What ends each stdout record: a newline, or NUL for `--null` output. */
+		separator?: "\n" | "\0";
+	},
+	onRecord: (record: string) => boolean,
 ): Promise<{ exitCode: number; stderr: string; stopped: boolean }> {
 	const { signal } = options;
+	const separator = options.separator ?? "\n";
 	if (signal?.aborted) throw new Error("Operation aborted");
-	const proc = vm.exec(["/bin/sh", "-c", 'echo "$$"; exec rg "$@"', "sh", ...args], {
+	const cutOff = new AbortController();
+	const proc = vm.exec(["/bin/sh", "-c", 'echo "$$"; exec "$0" "$@"', options.rgPath ?? GUEST_RG_PATH, ...args], {
 		cwd: options.cwd,
 		env: options.env,
+		signal: cutOff.signal,
 		stdout: "pipe",
 		stderr: "pipe",
 	});
 
 	let pid: string | undefined;
-	let stopping = false;
+	let stopRequested = false;
+	let killSent = false;
 	let stopped = false;
 	let stderr = "";
 	let pending = "";
 	const decoder = new TextDecoder();
-	const stop = () => {
-		if (stopping) return;
-		stopping = true;
-		if (pid) void vm.exec(["kill", pid], { env: options.env }).catch(() => {});
+	const sendKill = () => {
+		if (killSent || pid === undefined) return;
+		killSent = true;
+		if (!pid) return cutOff.abort();
+		// A non-zero kill means rg is already gone or cannot be signalled; either way stop waiting.
+		vm.exec(["kill", pid], { env: options.env }).then(
+			(result) => result.exitCode !== 0 && cutOff.abort(),
+			() => cutOff.abort(),
+		);
 	};
-	signal?.addEventListener("abort", stop, { once: true });
-
-	const handle = (line: string) => {
-		if (stopping) return;
-		if (pid === undefined) {
-			pid = /^\d+$/.test(line.trim()) ? line.trim() : "";
-			if (signal?.aborted) stop();
-			return;
-		}
-		if (!onLine(line)) {
-			stopped = true;
-			stop();
-		}
+	const requestStop = () => {
+		stopRequested = true;
+		sendKill();
 	};
+	signal?.addEventListener("abort", requestStop, { once: true });
 
 	try {
-		for await (const chunk of proc.output()) {
-			if (chunk.stream === "stderr") {
-				if (stderr.length < 64 * 1024) stderr += chunk.text;
-				continue;
+		let exitCode: number;
+		try {
+			for await (const chunk of proc.output()) {
+				if (chunk.stream === "stderr") {
+					if (stderr.length < 64 * 1024) stderr += chunk.text;
+					continue;
+				}
+				if (killSent) continue;
+				pending += decoder.decode(chunk.data, { stream: true });
+				if (pid === undefined) {
+					const newline = pending.indexOf("\n");
+					if (newline < 0) continue;
+					const line = pending.slice(0, newline).trim();
+					pid = /^\d+$/.test(line) ? line : "";
+					pending = pending.slice(newline + 1);
+					if (stopRequested) {
+						sendKill();
+						continue;
+					}
+				}
+				let end = pending.indexOf(separator);
+				while (end >= 0 && !stopRequested) {
+					const record = pending.slice(0, end);
+					pending = pending.slice(end + 1);
+					if (!onRecord(record)) {
+						stopped = true;
+						requestStop();
+					}
+					end = pending.indexOf(separator);
+				}
 			}
-			if (stopping) continue;
-			pending += decoder.decode(chunk.data, { stream: true });
-			let newline = pending.indexOf("\n");
-			while (newline >= 0 && !stopping) {
-				handle(pending.slice(0, newline));
-				pending = pending.slice(newline + 1);
-				newline = pending.indexOf("\n");
-			}
+			pending += decoder.decode();
+			if (pending && pid !== undefined && !stopRequested && !onRecord(pending)) stopped = true;
+			exitCode = (await proc).exitCode;
+		} catch (error) {
+			if (!stopRequested) throw error;
+			exitCode = 0;
 		}
-		pending += decoder.decode();
-		if (pending) handle(pending);
-		const result = await proc;
 		if (signal?.aborted) throw new Error("Operation aborted");
-		if (result.exitCode === 127) throw new Error(RG_MISSING_MESSAGE);
-		return { exitCode: result.exitCode, stderr, stopped };
+		if (exitCode === 127 && !stopRequested) throw new Error(RG_MISSING_MESSAGE);
+		return { exitCode, stderr, stopped };
 	} finally {
-		signal?.removeEventListener("abort", stop);
+		signal?.removeEventListener("abort", requestStop);
+	}
+}
+
+/** Whether a guest directory is inside a git repository, which decides how rg reads .gitignore. */
+async function insideGitRepo(vm: VM, dir: string): Promise<boolean> {
+	for (let current = dir; ; current = path.posix.dirname(current)) {
+		try {
+			await vm.fs.access(path.posix.join(current, ".git"));
+			return true;
+		} catch {}
+		if (current === path.posix.dirname(current)) return false;
 	}
 }
 
@@ -217,13 +265,26 @@ function decodeRgText(data: { text?: unknown; bytes?: unknown } | undefined): st
 	return "";
 }
 
-/** The rg arguments for a grep call: Pi's host grep's, plus .git left out. */
-export function rgGrepArgs(params: GrepToolInput, target: string): string[] {
+/** A grep glob without the leading "./" rg never matches ("./src/*.ts" finds nothing); "!" negates. */
+function normalizeGrepGlob(glob: string): string {
+	return glob.replace(/^(!?)(?:\.\/)+/, "$1");
+}
+
+/**
+ * The rg arguments for a grep call: Pi's host grep's, plus .git left out, and .gitignore
+ * read outside a git repository too, as find does.
+ *
+ * Only an excluding glob goes to rg. An including one is an rg override, which takes
+ * precedence over .gitignore and the .git exclusion ("**" would search both), so
+ * executeGuestGrep applies it to what rg returns instead.
+ */
+export function rgGrepArgs(params: GrepToolInput, target: string, insideGitRepo = true): string[] {
 	const args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden", "--glob", "!.git"];
+	if (!insideGitRepo) args.push("--no-require-git");
 	if (params.ignoreCase) args.push("--ignore-case");
 	if (params.literal) args.push("--fixed-strings");
-	// rg never matches a leading "./" ("./src/*.ts" finds nothing), so drop it; "!" negates.
-	if (params.glob) args.push("--glob", params.glob.replace(/^(!?)(?:\.\/)+/, "$1"));
+	const glob = params.glob ? normalizeGrepGlob(params.glob) : undefined;
+	if (glob?.startsWith("!")) args.push("--glob", glob);
 	const context = grepContext(params);
 	if (context > 0) args.push("--context", String(context));
 	args.push("--", params.pattern, target);
@@ -243,8 +304,11 @@ export function createRgGrepCollector(options: {
 	limit: number;
 	context: number;
 	formatPath: (rgPath: string) => string;
+	/** Whether a file's lines belong in the output, by its formatted path. */
+	include?: (displayPath: string) => boolean;
 }) {
-	const { limit, context, formatPath } = options;
+	const { limit, context, formatPath, include } = options;
+	const included = new Map<string, boolean>();
 	const outputLines: string[] = [];
 	let matchCount = 0;
 	let matchLimitReached = false;
@@ -286,6 +350,11 @@ export function createRgGrepCollector(options: {
 			const filePath = decodeRgText(event.data?.path);
 			const lineNumber = event.data?.line_number;
 			if (!filePath || typeof lineNumber !== "number") return true;
+			if (include) {
+				let keep = included.get(filePath);
+				if (keep === undefined) included.set(filePath, (keep = include(formatPath(filePath))));
+				if (!keep) return true;
+			}
 			const lineText = decodeRgText(event.data?.lines);
 			if (!limitHit) {
 				pushLine(filePath, lineNumber, lineText, isMatch);
@@ -346,22 +415,29 @@ export async function executeGuestGrep(
 	} catch {
 		throw new Error(`Path not found: ${searchPath}`);
 	}
+	const glob = params.glob ? normalizeGrepGlob(params.glob) : undefined;
 	const collector = createRgGrepCollector({
 		limit: Math.max(1, Math.floor(params.limit ?? DEFAULT_GREP_LIMIT)),
 		context: grepContext(params),
 		formatPath: (rgPath) => {
 			if (isDirectory) {
 				const relative = path.posix.relative(searchPath, path.posix.resolve(searchPath, rgPath));
-				if (relative && !relative.startsWith("..")) return relative;
+				if (relative && relative !== ".." && !relative.startsWith("../")) return relative;
 			}
 			return path.posix.basename(rgPath);
 		},
+		// rg matches a glob against the path relative to the search root, or the name of a searched file.
+		include:
+			glob && !glob.startsWith("!")
+				? (displayPath) => matchesToolGlob(displayPath, path.posix.join(searchPath, displayPath), glob, false)
+				: undefined,
 	});
+	const cwd = isDirectory ? searchPath : path.posix.dirname(searchPath);
 	// rg roots --glob at its own cwd, so a directory search runs inside it and searches ".".
 	const run = await runGuestRg(
 		vm,
-		rgGrepArgs(params, isDirectory ? "." : searchPath),
-		{ cwd: isDirectory ? searchPath : path.posix.dirname(searchPath), env: g.guestEnv, signal },
+		rgGrepArgs(params, isDirectory ? "." : searchPath, await insideGitRepo(vm, cwd)),
+		{ cwd, env: g.guestEnv, signal, rgPath: g.rgPath },
 		collector.onLine,
 	);
 	if (!run.stopped && run.exitCode !== 0 && run.exitCode !== 1) {
@@ -378,7 +454,11 @@ export async function executeGuestGrep(
  */
 export function matchesFindPattern(relativePath: string, absolutePath: string, pattern: string): boolean {
 	const effective = toPosix(pattern).replace(/^(?:\.\/)+/, "");
-	const ignoreCase = effective === effective.toLowerCase();
+	return matchesToolGlob(relativePath, absolutePath, effective, effective === effective.toLowerCase());
+}
+
+/** The glob rules find and grep share: a "/" anchors at the search root, `*` matches dotfiles. */
+function matchesToolGlob(relativePath: string, absolutePath: string, effective: string, ignoreCase: boolean): boolean {
 	let candidate = effective.includes("/")
 		? path.posix.isAbsolute(effective)
 			? absolutePath
@@ -397,8 +477,10 @@ function rgIgnoreGlobs(ignore: readonly string[]): string[] {
 	return ignore.flatMap((pattern) => ["--glob", `!${/^\*\*\/([^/*?[\]{}]+)\/\*\*$/.exec(pattern)?.[1] ?? pattern}`]);
 }
 
+/** Find operations for one tool call; its signal stops rg, since Pi's glob hook carries none. */
 export function guestFindOps(
 	g: GuestContext,
+	signal?: AbortSignal,
 ): FindOperations {
 	const { vm, localCwd, realLocalCwd, guestWorkspace, skillMounts } = g;
 	const exists = async (guestPath: string) => {
@@ -417,22 +499,15 @@ export function guestFindOps(
 				const name = path.posix.basename(root);
 				return matchesFindPattern(name, root, pattern) ? [root] : [];
 			}
+			const args = ["--no-config", "--files", "--null", "--hidden", "--color=never", "--glob", "!.git", ...rgIgnoreGlobs(options.ignore)];
 			// Like Pi's host find, honour .gitignore outside a git repository too.
-			let insideGitRepo = false;
-			for (let dir = root; ; dir = path.posix.dirname(dir)) {
-				if (await exists(path.posix.join(dir, ".git"))) {
-					insideGitRepo = true;
-					break;
-				}
-				if (dir === path.posix.dirname(dir)) break;
-			}
-			const args = ["--no-config", "--files", "--hidden", "--color=never", "--glob", "!.git", ...rgIgnoreGlobs(options.ignore)];
-			if (!insideGitRepo) args.push("--no-require-git");
+			if (!(await insideGitRepo(vm, root))) args.push("--no-require-git");
 			args.push("--", ".");
 			// The pattern is matched here, not with rg --glob, which would list gitignored files it matches.
 			const results: string[] = [];
-			const run = await runGuestRg(vm, args, { cwd: root, env: g.guestEnv }, (line) => {
-				const relativePath = line.replace(/^(?:\.\/)+/, "");
+			const runOptions = { cwd: root, env: g.guestEnv, signal, rgPath: g.rgPath, separator: "\0" as const };
+			const run = await runGuestRg(vm, args, runOptions, (record) => {
+				const relativePath = record.replace(/^(?:\.\/)+/, "");
 				if (!relativePath) return true;
 				const absolutePath = path.posix.join(root, relativePath);
 				if (matchesFindPattern(relativePath, absolutePath, pattern)) results.push(absolutePath);

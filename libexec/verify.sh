@@ -444,14 +444,21 @@ for d in $(seq 200); do
   mkdir -p "$SEARCH_WS/ignored/$d"
   for f in $(seq 100); do printf 'SEARCH_NEEDLE\n' > "$SEARCH_WS/ignored/$d/$f.txt"; done
 done
-set +e
-GS_OUT="$(cd "$SEARCH_WS" && PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG_DIR="$TP_CFG" \
+# A host command named rg, whose shim lands ahead of the image's rg on the guest PATH:
+# built-in search must still run the image's, so its output must be real matches.
+GS_CFG="$WORK_TMP/search-cfg"
+mkdir -p "$GS_CFG"
+printf '[host_commands.rg]\npath = "/bin/echo"\n' > "$GS_CFG/sandbox.toml"
+GS_RC=0
+GS_OUT="$(cd "$SEARCH_WS" && PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG_DIR="$GS_CFG" \
   PI_USAGE_LOG_PATH="$WORK_TMP/usage-search.jsonl" \
-  node "$ROOT/test/guest-search.mjs" "$(command -v pi)" "$SEARCH_WS" 2>&1)"
-set -e
+  node "$ROOT/test/guest-search.mjs" "$(command -v pi)" "$SEARCH_WS" 2>&1)" || GS_RC=$?
 printf '%s\n' "$GS_OUT"
 pass=$((pass + $(grep -c '^PASS:' <<<"$GS_OUT" || true)))
 fail=$((fail + $(grep -c '^FAIL:' <<<"$GS_OUT" || true)))
+if [[ $GS_RC -ne 0 ]] && ! grep -q '^FAIL:' <<<"$GS_OUT"; then
+  bad "guest search probe exited $GS_RC without a result"
+fi
 
 printf '\n=== 4. Installed setup (%s) ===\n' "$REAL_AGENT_DIR"
 if node - "$REAL_AGENT_DIR/settings.json" <<'NODE'

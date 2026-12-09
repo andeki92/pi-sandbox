@@ -409,12 +409,12 @@ export default function (pi: ExtensionAPI) {
 	// The host-side definition supplies name, schema and rendering; only execution moves.
 	function route<P extends TSchema, D, S>(
 		base: ToolDefinition<P, D, S>,
-		inGuest: (g: GuestContext) => ToolDefinition<P, D, S>,
+		inGuest: (g: GuestContext, signal?: AbortSignal) => ToolDefinition<P, D, S>,
 	): void {
 		pi.registerTool<P, D, S>({
 			...base,
 			async execute(id, params, signal, onUpdate, ctx) {
-				return inGuest(await guest(ctx)).execute(id, params, signal, onUpdate, ctx);
+				return inGuest(await guest(ctx), signal).execute(id, params, signal, onUpdate, ctx);
 			},
 		});
 	}
@@ -423,7 +423,7 @@ export default function (pi: ExtensionAPI) {
 	route(createWriteToolDefinition(localCwd), (g) => createWriteToolDefinition(g.guestWorkspace, { operations: guestWriteOps(g) }));
 	route(createEditToolDefinition(localCwd), (g) => createEditToolDefinition(g.guestWorkspace, { operations: guestEditOps(g) }));
 	route(createLsToolDefinition(localCwd), (g) => createLsToolDefinition(g.guestWorkspace, { operations: guestLsOps(g) }));
-	route(createFindToolDefinition(localCwd), (g) => createFindToolDefinition(g.guestWorkspace, { operations: guestFindOps(g) }));
+	route(createFindToolDefinition(localCwd), (g, signal) => createFindToolDefinition(g.guestWorkspace, { operations: guestFindOps(g, signal) }));
 	route(createBashToolDefinition(localCwd, noEnv), (g) =>
 		createBashToolDefinition(g.guestWorkspace, { ...noEnv, operations: guestBashOps(g) }),
 	);

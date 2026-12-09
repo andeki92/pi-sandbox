@@ -9,21 +9,33 @@ import { GUEST_PATH } from "./env.ts";
 import {
 	createRgGrepCollector,
 	executeGuestGrep,
+	GUEST_RG_PATH,
 	guestFindOps,
 	matchesFindPattern,
 	RG_MISSING_MESSAGE,
 	runGuestRg,
 } from "./guest-ops.ts";
 
+// The tests run this machine's ripgrep (CI installs it), standing in for the image's.
+const HOST_RG = (() => {
+	try {
+		return execFileSync("sh", ["-c", "command -v rg"], { encoding: "utf8" }).trim();
+	} catch {
+		throw new Error("these tests need ripgrep (rg) on PATH");
+	}
+})();
+
 // A stand-in for the Gondolin VM that runs each exec on this machine, so the real
-// ripgrep, the pid-and-kill stop and the exit-127 path are all exercised.
-function localVm() {
+// ripgrep, the pid-and-kill stop and the exit-127 path are all exercised. Like
+// Gondolin, aborting an exec ends its output and rejects it on the host side.
+function localVm({ killExitCode } = {}) {
 	return {
 		fs: {
 			stat: (p) => fs.promises.stat(p),
 			access: (p) => fs.promises.access(p),
 		},
 		exec(argv, opts = {}) {
+			if (argv[0] === "kill" && killExitCode !== undefined) return Promise.resolve({ exitCode: killExitCode });
 			const child = spawn(argv[0], argv.slice(1), { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
 			const queue = [];
 			let wake;
@@ -41,6 +53,12 @@ function localVm() {
 			const done = new Promise((resolve, reject) => {
 				child.on("error", reject);
 				child.on("close", (code, signal) => resolve({ exitCode: code ?? 128, signal }));
+				opts.signal?.addEventListener("abort", () => {
+					open = 0;
+					wake?.();
+					reject(new Error("exec aborted"));
+					child.kill(); // tidy up after the test; Gondolin leaves the process running
+				});
 			});
 			return {
 				async *output() {
@@ -74,9 +92,10 @@ function workspace() {
 	return { dir, write };
 }
 
-function guest(dir, env = { PATH: GUEST_PATH }) {
+function guest(dir, { env = { PATH: GUEST_PATH }, rgPath = HOST_RG, vm = localVm() } = {}) {
 	return {
-		vm: localVm(),
+		vm,
+		rgPath,
 		localCwd: dir,
 		realLocalCwd: dir,
 		guestWorkspace: dir,
@@ -128,7 +147,7 @@ test("grep reports a missing path and a bad pattern", async () => {
 
 test("an image without rg gets an error naming build-image", async () => {
 	const { dir } = workspace();
-	await assert.rejects(executeGuestGrep(guest(dir, { PATH: "/nonexistent" }), { pattern: "x" }), {
+	await assert.rejects(executeGuestGrep(guest(dir, { rgPath: "/nonexistent/rg" }), { pattern: "x" }), {
 		message: RG_MISSING_MESSAGE,
 	});
 });
@@ -138,15 +157,59 @@ test("stopping early and aborting both end rg instead of leaving it running", as
 	const g = guest(dir);
 	// Without a stop this search never ends.
 	const endless = ["--text", "--line-buffered", "--no-filename", ".", "/dev/urandom"];
-	const stopped = await runGuestRg(g.vm, endless, { cwd: dir, env: g.guestEnv }, () => false);
+	const opts = { cwd: dir, env: g.guestEnv, rgPath: HOST_RG };
+	const stopped = await runGuestRg(g.vm, endless, opts, () => false);
 	assert.equal(stopped.stopped, true);
 
 	const controller = new AbortController();
 	setTimeout(() => controller.abort(), 200);
 	await assert.rejects(
-		runGuestRg(g.vm, endless, { cwd: dir, env: g.guestEnv, signal: controller.signal }, () => true),
+		runGuestRg(g.vm, endless, { ...opts, signal: controller.signal }, () => true),
 		/Operation aborted/,
 	);
+
+	// An abort before rg's pid has been read still kills it once the pid arrives.
+	const early = new AbortController();
+	const pending = runGuestRg(g.vm, endless, { ...opts, signal: early.signal }, () => true);
+	early.abort();
+	await assert.rejects(pending, /Operation aborted/);
+
+	// A kill that fails cuts the exec off rather than waiting on rg forever.
+	const failingKill = localVm({ killExitCode: 1 });
+	assert.equal((await runGuestRg(failingKill, endless, opts, () => false)).stopped, true);
+});
+
+test("the image's ripgrep runs by absolute path, never a same-name host-command shim on PATH", async () => {
+	assert.equal(GUEST_RG_PATH, "/usr/bin/rg");
+	const { dir } = workspace();
+	const shims = fs.mkdtempSync(path.join(os.tmpdir(), "shims-"));
+	fs.writeFileSync(path.join(shims, "rg"), "#!/bin/sh\necho SHIM\n", { mode: 0o755 });
+	const g = guest(dir, { env: { PATH: `${shims}:${GUEST_PATH}` } });
+	assert.match(text(await executeGuestGrep(g, { pattern: "enum ProposalKind" })), /src\/app\.ts:2:/);
+});
+
+test("an including grep glob never brings back gitignored files or .git", async () => {
+	const { dir } = workspace();
+	const g = guest(dir);
+	const out = text(await executeGuestGrep(g, { pattern: "enum ProposalKind", glob: "**" }));
+	assert.deepEqual(out.split("\n").sort(), [".github/ci.yml:1: enum ProposalKind", "src/app.ts:2: enum ProposalKind {}"]);
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", glob: "*.ts" })), "src/app.ts:2: enum ProposalKind {}");
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", glob: "!*.ts" })), ".github/ci.yml:1: enum ProposalKind");
+	// A searched file is matched by its name, as rg does.
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "*.md" })), "No matches found");
+	assert.equal(text(await executeGuestGrep(g, { pattern: "ProposalKind", path: "src/app.ts", glob: "*.ts" })), "app.ts:2: enum ProposalKind {}");
+});
+
+test("grep keeps a directory whose name starts with two dots", async () => {
+	const { dir, write } = workspace();
+	write("..cache/sub/z.txt", "dotdot\n");
+	assert.equal(text(await executeGuestGrep(guest(dir), { pattern: "dotdot" })), "..cache/sub/z.txt:1: dotdot");
+});
+
+test("grep honours .gitignore outside a git repository too", async () => {
+	const { dir } = workspace();
+	fs.rmSync(path.join(dir, ".git"), { recursive: true });
+	assert.equal(text(await executeGuestGrep(guest(dir), { pattern: "enum ProposalKind {}", literal: true })), "src/app.ts:2: enum ProposalKind {}");
 });
 
 test("the collector keeps the last match's trailing context, as Pi's host grep does", () => {
@@ -186,4 +249,18 @@ test("find honours .gitignore outside a git repository too", async () => {
 	fs.rmSync(path.join(dir, ".git"), { recursive: true });
 	const results = await guestFindOps(guest(dir)).glob("*.ts", dir, { ignore: [], limit: 10 });
 	assert.deepEqual(results, [path.join(dir, "src/app.ts")]);
+});
+
+test("find keeps a file name with a newline in it whole", async () => {
+	const { dir, write } = workspace();
+	write("src/a\nphantom.ts", "x\n");
+	const results = await guestFindOps(guest(dir)).glob("*.ts", path.join(dir, "src"), { ignore: [], limit: 10 });
+	assert.deepEqual(results.sort(), [path.join(dir, "src/a\nphantom.ts"), path.join(dir, "src/app.ts")]);
+});
+
+test("find stops rg when its call is aborted", async () => {
+	const { dir } = workspace();
+	const controller = new AbortController();
+	controller.abort();
+	await assert.rejects(guestFindOps(guest(dir), controller.signal).glob("*", dir, { ignore: [], limit: 10 }), /Operation aborted/);
 });

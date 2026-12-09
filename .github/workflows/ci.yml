@@ -29,6 +29,10 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts --include=optional --no-fund --no-audit
+      - name: ripgrep (the guest search tests run it on the runner)
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install ripgrep
+          else sudo apt-get update -q && sudo apt-get install -y -q ripgrep; fi
       - run: npm run typecheck
       - run: npm test
       - name: shell syntax

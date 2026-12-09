@@ -144,6 +144,8 @@ At the end of each session, `extensions/usage-insights` appends one metadata-onl
 
 ## Development
 
+`npm test` needs ripgrep (`rg`) on `PATH`: the guest search tests run it in place of the image's.
+
 ```bash
 npm ci && npm test && npm run typecheck
 bin/pi-sandbox bootstrap   # point Pi at this checkout

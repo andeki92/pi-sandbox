@@ -21,6 +21,10 @@ const child = spawn(piBin, ["--mode", "rpc", "--no-session", "-e", fixture, "--m
 });
 let stderr = "";
 child.stderr.on("data", (d) => (stderr += d));
+// A launcher that cannot start fails the pending call, which reports it.
+child.on("error", (error) => {
+	for (const w of waiters.splice(0)) w.reject(error);
+});
 
 const waiters = [];
 const starts = new Map();
@@ -39,7 +43,11 @@ readline.createInterface({ input: child.stdout }).on("line", (line) => {
 async function call(tool, args) {
 	const settled = new Promise((resolve, reject) => {
 		const t = setTimeout(() => reject(new Error(`timeout; stderr=${stderr.slice(-500)}`)), 180_000);
-		waiters.push({ match: (m) => m.type === "agent_settled", resolve: (m) => (clearTimeout(t), resolve(m)) });
+		waiters.push({
+			match: (m) => m.type === "agent_settled",
+			resolve: (m) => (clearTimeout(t), resolve(m)),
+			reject: (e) => (clearTimeout(t), reject(e)),
+		});
 	});
 	child.stdin.write(`${JSON.stringify({ type: "prompt", message: `call ${tool} ${JSON.stringify(args)}` })}\n`);
 	await settled;
@@ -54,7 +62,7 @@ const check = (name, ok, detail) => {
 
 try {
 	const grep = await call("grep", { pattern: "SEARCH_NEEDLE" });
-	check("guest grep returns no match from a gitignored directory", grep.text.trim() === "src/real.ts:1: SEARCH_NEEDLE", grep.text.slice(0, 300));
+	check("guest grep returns no match from a gitignored directory, and runs the image's rg, not a host-command shim", grep.text.trim() === "src/real.ts:1: SEARCH_NEEDLE", grep.text.slice(0, 300));
 	check(`guest grep finishes within ${BOUND_MS / 1000}s on a tree with a large ignored directory`, grep.ms < BOUND_MS, `${grep.ms}ms`);
 
 	const find = await call("find", { pattern: "*.txt" });
