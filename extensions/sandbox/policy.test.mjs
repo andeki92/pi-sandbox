@@ -194,8 +194,8 @@ test("buildGuestEnv scrubs OCI, KUBECONFIG, cloud, SSH, host git tokens, and pas
 test("toGuestPath maps workspace and trusted skill mounts while keeping other external paths in guest root", () => {
 	const skillMounts = [
 		{
-			hostDir: "/home/dev/.local/share/pi-team-package/skills/sandbox-pr-workflow",
-			realHostDir: "/home/dev/.dotfiles/config/pi/.local/share/pi-team-package/skills/sandbox-pr-workflow",
+			hostDir: "/home/dev/.local/share/pi-sandbox/skills/sandbox-pr-workflow",
+			realHostDir: "/home/dev/.dotfiles/config/pi/.local/share/pi-sandbox/skills/sandbox-pr-workflow",
 			guestDir: "/tmp/pi-skills/0-sandbox-pr-workflow",
 		},
 	];
@@ -211,7 +211,7 @@ test("toGuestPath maps workspace and trusted skill mounts while keeping other ex
 		toGuestPath(
 			"/work/repo",
 			"/workspace",
-			"/home/dev/.local/share/pi-team-package/skills/sandbox-pr-workflow/SKILL.md",
+			"/home/dev/.local/share/pi-sandbox/skills/sandbox-pr-workflow/SKILL.md",
 			"/work/repo",
 			skillMounts,
 		),
@@ -221,7 +221,7 @@ test("toGuestPath maps workspace and trusted skill mounts while keeping other ex
 		toGuestPath(
 			"/work/repo",
 			"/workspace",
-			"/home/dev/.dotfiles/config/pi/.local/share/pi-team-package/skills/sandbox-pr-workflow/scripts/check.sh",
+			"/home/dev/.dotfiles/config/pi/.local/share/pi-sandbox/skills/sandbox-pr-workflow/scripts/check.sh",
 			"/work/repo",
 			skillMounts,
 		),
@@ -246,7 +246,7 @@ test("buildTrustedSkillMounts mounts external skill dirs read-only and refuses s
 	try {
 		const fakeHome = path.join(tmp, "home");
 		const workspace = path.join(fakeHome, "work", "app");
-		const pkgSkillDir = path.join(fakeHome, ".local", "share", "pi-team-package", "skills", "pr-workflow");
+		const pkgSkillDir = path.join(fakeHome, ".local", "share", "pi-sandbox", "skills", "pr-workflow");
 		const projectSkillDir = path.join(workspace, ".pi", "skills", "local-skill");
 		const kubeDir = path.join(fakeHome, ".kube");
 

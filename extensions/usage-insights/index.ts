@@ -93,7 +93,7 @@ export default function (pi: ExtensionAPI) {
 		backend: null,
 	};
 
-	pi.events.on("pi-team:sandbox-state", (payload: unknown) => {
+	pi.events.on("pi-sandbox:state", (payload: unknown) => {
 		if (!payload || typeof payload !== "object") return;
 		const state = payload as {
 			active?: unknown;
@@ -136,8 +136,8 @@ export default function (pi: ExtensionAPI) {
 		invokedSkills.clear();
 		refreshLoadedResources();
 
-		// Query gondolin-sandbox in case it started before this extension.
-		pi.events.emit("pi-team:sandbox-query", {});
+		// Query the sandbox extension in case it started before this extension.
+		pi.events.emit("pi-sandbox:query", {});
 	}
 
 	function refreshLoadedResources(): void {

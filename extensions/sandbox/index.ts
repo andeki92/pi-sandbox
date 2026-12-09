@@ -428,10 +428,10 @@ function failClosedExit(reason: string): never {
 	process.stderr.write(
 		[
 			"",
-			"[gondolin-sandbox] FATAL: Failed to start Gondolin micro-VM sandbox.",
-			`[gondolin-sandbox] Reason: ${reason}`,
-			"[gondolin-sandbox] Refusing to fall back to host tools (fail-closed).",
-			"[gondolin-sandbox] If you explicitly intend to run unsandboxed, use: pi-unsafe",
+			"[pi-sandbox] FATAL: Failed to start Gondolin micro-VM sandbox.",
+			`[pi-sandbox] Reason: ${reason}`,
+			"[pi-sandbox] Refusing to fall back to host tools (fail-closed).",
+			"[pi-sandbox] If you explicitly intend to run unsandboxed, use: pi-unsafe",
 			"",
 		].join("\n"),
 	);
@@ -450,12 +450,12 @@ export default function (pi: ExtensionAPI) {
 			guestWorkspace: null,
 		};
 
-		pi.events.on("pi-team:sandbox-query", () => {
-			pi.events.emit("pi-team:sandbox-state", unsafeState);
+		pi.events.on("pi-sandbox:query", () => {
+			pi.events.emit("pi-sandbox:state", unsafeState);
 		});
 
 		pi.on("session_start", (_event, ctx) => {
-			pi.events.emit("pi-team:sandbox-state", unsafeState);
+			pi.events.emit("pi-sandbox:state", unsafeState);
 			if (ctx.hasUI) {
 				ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("error", "SANDBOX OFF (pi-unsafe)"));
 				ctx.ui.notify(
@@ -510,8 +510,8 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	pi.events.on("pi-team:sandbox-query", () => {
-		pi.events.emit("pi-team:sandbox-state", currentState());
+	pi.events.on("pi-sandbox:query", () => {
+		pi.events.emit("pi-sandbox:state", currentState());
 	});
 
 	function discoverTrustedSkillFiles(): string[] {
@@ -617,7 +617,7 @@ export default function (pi: ExtensionAPI) {
 		activeGhAuthSource = ghAuth?.source ?? null;
 		activeSkillMounts = skillMounts;
 
-		pi.events.emit("pi-team:sandbox-state", currentState());
+		pi.events.emit("pi-sandbox:state", currentState());
 		const ghBadge = activeGhAuthSource ? " +gh" : "";
 		ctx?.ui.setStatus(
 			"gondolin",
@@ -666,7 +666,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.toolName === "powershell") {
 			return {
 				block: true,
-				reason: "Blocked by gondolin-sandbox: Windows/PowerShell interop is disabled inside sandboxed sessions.",
+				reason: "Blocked by pi-sandbox: Windows/PowerShell interop is disabled inside sandboxed sessions.",
 			};
 		}
 
@@ -676,7 +676,7 @@ export default function (pi: ExtensionAPI) {
 				return {
 					block: true,
 					reason:
-						"Blocked by gondolin-sandbox: foreground subagents (async: false) do not load ambient extensions and would bypass Gondolin. Run background subagents (async: true) instead.",
+						"Blocked by pi-sandbox: foreground subagents (async: false) do not load ambient extensions and would bypass Gondolin. Run background subagents (async: true) instead.",
 				};
 			}
 		}

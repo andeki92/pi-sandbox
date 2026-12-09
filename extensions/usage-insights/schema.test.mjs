@@ -35,8 +35,8 @@ test("sanitizeExtensionSource strips local host paths and credentials", () => {
 		"https://github.com/org/pi-pkg",
 	);
 	assert.equal(
-		sanitizeExtensionSource("/home/alice/.local/share/pi-team-package"),
-		"pi-team-package",
+		sanitizeExtensionSource("/home/alice/.local/share/pi-sandbox"),
+		"pi-sandbox",
 	);
 	assert.equal(
 		sanitizeExtensionSource("/home/alice/.pi/agent/extensions/custom-ext.ts"),
@@ -70,7 +70,7 @@ test("exportUsageEvent writes valid v1 JSONL with strictly allowlisted metadata 
 			toolCalls: { bash: { calls: 3, errors: 1 } },
 			totalToolCalls: 3,
 			totalToolErrors: 1,
-			loadedExtensions: ["pi-team-package"],
+			loadedExtensions: ["pi-sandbox"],
 			loadedSkills: ["sandbox-pr-workflow"],
 			invokedSkills: ["sandbox-pr-workflow"],
 			sandbox: { active: true, escapeHatchUsed: false, backend: "krun" },

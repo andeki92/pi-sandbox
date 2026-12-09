@@ -1,7 +1,7 @@
 {
-  "name": "pi-team-package",
-  "version": "0.1.0",
-  "description": "Team Pi baseline package: fail-closed Gondolin sandbox, metadata-only usage insights, skills, prompts, and templates.",
+  "name": "pi-sandbox",
+  "version": "0.2.0",
+  "description": "Run Pi's tools in a fail-closed Gondolin micro-VM: default-deny tools and egress, protected workspace paths, host-side credential injection.",
   "type": "module",
   "private": true,
   "keywords": [
@@ -9,7 +9,7 @@
   ],
   "pi": {
     "extensions": [
-      "./extensions/gondolin-sandbox/index.ts",
+      "./extensions/sandbox/index.ts",
       "./extensions/usage-insights/index.ts"
     ],
     "skills": [
@@ -21,7 +21,7 @@
     "changelogPath": "./CHANGELOG.md"
   },
   "scripts": {
-    "test": "node --test extensions/gondolin-sandbox/policy.test.mjs extensions/usage-insights/schema.test.mjs"
+    "test": "node --test extensions/sandbox/policy.test.mjs extensions/usage-insights/schema.test.mjs"
   },
   "dependencies": {
     "@earendil-works/gondolin": "0.14.0"
@@ -32,5 +32,13 @@
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andeki92/pi-sandbox.git"
+  },
+  "license": "MIT",
+  "bin": {
+    "pi-sandbox": "bin/pi-sandbox"
   }
 }

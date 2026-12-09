@@ -25,7 +25,7 @@ import {
 } from "./policy.ts";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const SANDBOX_ENTRY = path.join(PACKAGE_ROOT, "extensions", "gondolin-sandbox", "index.ts");
+const SANDBOX_ENTRY = path.join(PACKAGE_ROOT, "extensions", "sandbox", "index.ts");
 
 function fail(reason) {
 	process.stderr.write(
@@ -107,16 +107,16 @@ function verifySandboxConfiguredInSettings(argv) {
 		if (!fs.existsSync(resolved)) continue;
 		const realResolved = fs.realpathSync(resolved);
 		if (realResolved === realPkgRoot) {
-			// Ensure the object form did not disable extensions via `extensions: []` or `-...gondolin-sandbox...`
+			// Ensure the object form did not disable extensions via `extensions: []` or `-...extensions/sandbox...`
 			if (typeof entry === "object" && entry !== null && Array.isArray(entry.extensions)) {
 				if (entry.extensions.length === 0) {
 					throw new Error("settings.json disables extensions on the sandbox package (extensions: []).");
 				}
 				const explicitlyExcluded = entry.extensions.some(
-					(p) => typeof p === "string" && (p.startsWith("!") || p.startsWith("-")) && p.includes("gondolin-sandbox"),
+					(p) => typeof p === "string" && (p.startsWith("!") || p.startsWith("-")) && p.includes("extensions/sandbox"),
 				);
 				if (explicitlyExcluded) {
-					throw new Error("settings.json excludes gondolin-sandbox from the sandbox package.");
+					throw new Error("settings.json excludes extensions/sandbox from the sandbox package.");
 				}
 			}
 			return;
