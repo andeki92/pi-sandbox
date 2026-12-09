@@ -17,10 +17,16 @@ const fs = require("node:fs");
 const state = JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, "utf8"));
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_GH_STATE + ".log", JSON.stringify(args) + "\\n");
-if (args[0] === "api" && args[1].endsWith("/rules/branches/main")) {
-  console.log(JSON.stringify(state.requiredChecks.length ? [{ type: "required_status_checks", parameters: { required_status_checks: state.requiredChecks.map((c) => (typeof c === "string" ? { context: c } : c)) } }] : [{ type: "deletion" }]));
-} else if (args[0] === "api" && args[1].includes("/check-runs")) {
-  console.log(JSON.stringify({ check_runs: state.runs }));
+const endpoint = args.find((a) => a.startsWith("repos/")) ?? "";
+const slurp = args.includes("--paginate") && args.includes("--slurp");
+// Without --paginate --slurp only the first page comes back, as with the real gh.
+const pages = (all) => (slurp ? all : all[0]);
+if (args[0] === "api" && endpoint.endsWith("/rules/branches/main")) {
+  const rule = state.requiredChecks.length ? { type: "required_status_checks", parameters: { required_status_checks: state.requiredChecks.map((c) => (typeof c === "string" ? { context: c } : c)) } } : { type: "deletion" };
+  console.log(JSON.stringify(pages(state.ruleOnSecondPage ? [Array.from({ length: 30 }, () => ({ type: "deletion" })), [rule]] : [[rule]])));
+} else if (args[0] === "api" && endpoint.includes("/check-runs")) {
+  const split = state.runsSplitAt ?? state.runs.length;
+  console.log(JSON.stringify(pages([{ check_runs: state.runs.slice(0, split) }, { check_runs: state.runs.slice(split) }])));
 } else if (args[0] === "release" && args[1] === "view") {
   process.exit(state.released ? 0 : 1);
 } else if (args[0] === "release" && args[1] === "create") {
@@ -374,5 +380,44 @@ test("a resumed release takes its notes from the tagged commit, not from main", 
 		assert.doesNotMatch(notes, /undefined|newer/);
 	} finally {
 		t.cleanup();
+	}
+});
+
+test("required checks and their runs are read from every page", () => {
+	const t = setup();
+	try {
+		const sha = t.prepared();
+		const base = t.green(sha);
+		// The required-checks rule sits on page 2 of the ruleset, and its check failed.
+		t.state({ ...base, ruleOnSecondPage: true, runs: [{ ...base.runs[0], conclusion: "failure" }, base.runs[1]] });
+		refused(t.release(["check", "0.3.0"]), /is failure/);
+		// The newest run of a check is on page 2 of the check runs.
+		const older = { ...base.runs[0], started_at: "2026-12-09T09:00:00Z" };
+		const newerFailure = { ...base.runs[0], conclusion: "failure", started_at: "2026-12-09T12:00:00Z" };
+		t.state({ ...base, runs: [older, base.runs[1], newerFailure], runsSplitAt: 2 });
+		refused(t.release(["check", "0.3.0"]), /is failure/);
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("tag refuses when either lockfile version field disagrees", () => {
+	for (const field of ["version", "packages-root"]) {
+		const t = setup();
+		try {
+			t.prepared();
+			const file = path.join(t.work, "package-lock.json");
+			const lock = JSON.parse(fs.readFileSync(file, "utf8"));
+			if (field === "version") lock.version = "0.2.9";
+			else lock.packages[""].version = "0.2.9";
+			fs.writeFileSync(file, `${JSON.stringify(lock, null, 2)}\n`);
+			t.g("commit", "-qam", `break lockfile ${field}`);
+			t.g("push", "-q", "origin", "main");
+			t.state(t.green(t.g("rev-parse", "HEAD")));
+			refused(t.release(["tag", "0.3.0"]), /package-lock\.json is not at 0\.3\.0/);
+			assert.equal(t.g("tag", "--list", "v0.3.0"), "", `no tag (${field})`);
+		} finally {
+			t.cleanup();
+		}
 	}
 });

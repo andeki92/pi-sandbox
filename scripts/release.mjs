@@ -109,7 +109,8 @@ function changelogSection(version, ref) {
 
 // --- gates ----------------------------------------------------------------------
 function requiredChecks(slug) {
-	const rules = JSON.parse(gh("api", `repos/${slug}/rules/branches/main`));
+	// Every page: a required-checks rule past the first 30 rules must still count.
+	const rules = JSON.parse(gh("api", "--paginate", "--slurp", `repos/${slug}/rules/branches/main`)).flat();
 	// Each required check is a name plus, usually, the app that must report it.
 	const checks = rules
 		.filter((r) => r.type === "required_status_checks")
@@ -121,7 +122,9 @@ function requiredChecks(slug) {
 }
 function assertCiGreen(slug, sha) {
 	const required = requiredChecks(slug);
-	const runs = JSON.parse(gh("api", `repos/${slug}/commits/${sha}/check-runs?per_page=100`)).check_runs ?? [];
+	const runs = JSON.parse(gh("api", "--paginate", "--slurp", `repos/${slug}/commits/${sha}/check-runs?per_page=100`)).flatMap(
+		(page) => page.check_runs ?? [],
+	);
 	for (const { context: name, app } of required) {
 		// A same-named run from another app doesn't satisfy a check the ruleset ties to an app.
 		const latest = runs
