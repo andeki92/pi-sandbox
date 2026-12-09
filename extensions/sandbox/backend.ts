@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadSandboxConfig, type SandboxFileConfig } from "./config.ts";
 
-/** Default custom Gondolin image built by scripts/pi-build-image.sh (includes git, gh, ripgrep, jq). */
+/** Default custom Gondolin image built by `pi-sandbox build-image` (includes git, gh, ripgrep, jq). */
 export const DEFAULT_CUSTOM_IMAGE_TAG = "pi-sandbox:latest";
 
 export interface BackendConfig {
@@ -157,7 +157,7 @@ export function resolveBackendConfig(
 		krunRunnerPath = findInstalledKrunRunner(packageRoot, env);
 		if (!krunRunnerPath) {
 			throw new Error(
-				`Gondolin krun runner binary not found. Run scripts/pi-bootstrap.sh (which installs optional platform dependencies) or set vmm = "qemu" with ${qemuArchBinary} installed.`,
+				`Gondolin krun runner binary not found. Run 'pi-sandbox bootstrap' (which installs optional platform dependencies) or set vmm = "qemu" with ${qemuArchBinary} installed.`,
 			);
 		}
 	} else {

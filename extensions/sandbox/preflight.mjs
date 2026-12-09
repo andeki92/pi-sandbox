@@ -68,6 +68,22 @@ function hasNoExtensionsFlag(argv) {
 	return false;
 }
 
+/**
+ * Where Pi keeps a configured package: git sources under `<agentDir>/git/<host>/<path>`,
+ * npm sources under `<agentDir>/npm/node_modules/<name>`, local paths as written.
+ */
+function resolvePackageDir(source, agentDir) {
+	const git = /^(?:git:|https?:\/\/)([^/@]+)\/([^@]+?)(?:\.git)?(?:@[^/]*)?$/.exec(source);
+	if (git) return path.join(agentDir, "git", git[1], git[2]);
+	if (source.startsWith("npm:")) {
+		const spec = source.slice(4);
+		const at = spec.lastIndexOf("@");
+		return path.join(agentDir, "npm", "node_modules", at > 0 ? spec.slice(0, at) : spec);
+	}
+	if (source.includes("://")) return undefined;
+	return source.startsWith("~") ? expandHomePath(source) : path.resolve(agentDir, source);
+}
+
 function verifySandboxConfiguredInSettings(argv) {
 	if (hasNoExtensionsFlag(argv) && !hasExplicitSandboxExtensionFlag(argv)) {
 		throw new Error(
@@ -84,7 +100,7 @@ function verifySandboxConfiguredInSettings(argv) {
 
 	if (!fs.existsSync(settingsPath)) {
 		throw new Error(
-			`Pi settings file not found at "${settingsPath}". Run scripts/pi-bootstrap.sh to configure the sandbox package.`,
+			`Pi settings file not found at "${settingsPath}". Run 'pi-sandbox bootstrap' to configure the sandbox package.`,
 		);
 	}
 
@@ -98,13 +114,8 @@ function verifySandboxConfiguredInSettings(argv) {
 	for (const entry of packages) {
 		const rawSource = typeof entry === "string" ? entry : entry?.source;
 		if (typeof rawSource !== "string") continue;
-		if (rawSource.startsWith("npm:") || rawSource.startsWith("git:") || rawSource.includes("://")) {
-			continue;
-		}
-		const resolved = rawSource.startsWith("~")
-			? expandHomePath(rawSource)
-			: path.resolve(agentDir, rawSource);
-		if (!fs.existsSync(resolved)) continue;
+		const resolved = resolvePackageDir(rawSource, agentDir);
+		if (!resolved || !fs.existsSync(resolved)) continue;
 		const realResolved = fs.realpathSync(resolved);
 		if (realResolved === realPkgRoot) {
 			// Ensure the object form did not disable extensions via `extensions: []` or `-...extensions/sandbox...`
@@ -135,7 +146,7 @@ function verifySandboxConfiguredInSettings(argv) {
 	}
 
 	throw new Error(
-		`Gondolin sandbox package (${PACKAGE_ROOT}) is not configured in "${settingsPath}". Run scripts/pi-bootstrap.sh.`,
+		`Gondolin sandbox package (${PACKAGE_ROOT}) is not configured in "${settingsPath}". Run 'pi-sandbox bootstrap'.`,
 	);
 }
 

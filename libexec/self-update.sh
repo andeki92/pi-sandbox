@@ -17,6 +17,7 @@ PI_LATEST_VERSION_URL="${PI_LATEST_VERSION_URL:-https://pi.dev/api/latest-versio
 AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 MANAGED_ROOT="$AGENT_DIR/install"
 BIN_DIR="${PI_BIN_DIR:-$HOME/.local/bin}"
+PI_SANDBOX_ROOT="${PI_SANDBOX_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 
 FORCE=0
 REQUESTED_VERSION=""
@@ -38,7 +39,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: pi-self-update [--sync] [--force] [--version X.Y.Z] [packageName version installSpec]
+Usage: pi-sandbox update [--sync] [--force] [--version X.Y.Z] [packageName version installSpec]
 
 Installs Pi from its official release lockfile and writes the sandboxed
 managed launcher (~/.pi/agent/bin/pi).
@@ -119,6 +120,8 @@ while [ -L "$pi_launcher" ]; do
     *) pi_launcher=${pi_launcher%/*}/$pi_link ;;
   esac
 done
+# Written by pi-sandbox: the package whose preflight gates every session.
+pi_sandbox_root=@PI_SANDBOX_ROOT@
 pi_bin_dir=${pi_launcher%/*}
 pi_agent_dir=${pi_bin_dir%/*}
 pi_current_file=$pi_agent_dir/install/current-version
@@ -141,33 +144,11 @@ if [ "${PI_SANDBOX_UNSAFE:-0}" != "1" ]; then
     install|remove|uninstall|update|list|config|auth|mcp|-v|--version|-h|--help|--list-models)
       ;;
     *)
-      pi_xdg_data=${XDG_DATA_HOME:-$HOME/.local/share}
-      pi_team_pkg=${PI_TEAM_PACKAGE_DIR:-$pi_xdg_data/pi-team-package}
-      pi_preflight=$pi_team_pkg/extensions/gondolin-sandbox/preflight.mjs
-      if [ -z "${PI_TEAM_PACKAGE_DIR:-}" ] && [ ! -r "$pi_preflight" ] && [ -r "${PI_CODING_AGENT_DIR:-$pi_agent_dir}/settings.json" ]; then
-        pi_settings_pkg=$(node - "${PI_CODING_AGENT_DIR:-$pi_agent_dir}" <<'NODE' 2>/dev/null || true
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const agentDir = process.argv[2];
-const s = JSON.parse(fs.readFileSync(path.join(agentDir, "settings.json"), "utf8"));
-for (const entry of s.packages || []) {
-  const src = typeof entry === "string" ? entry : entry?.source;
-  if (typeof src !== "string" || src.startsWith("npm:") || src.startsWith("git:") || src.includes("://")) continue;
-  const resolved = src.startsWith("~/") ? path.join(os.homedir(), src.slice(2)) : path.resolve(agentDir, src);
-  const pf = path.join(resolved, "extensions", "gondolin-sandbox", "preflight.mjs");
-  if (fs.existsSync(pf)) { process.stdout.write(pf); break; }
-}
-NODE
-)
-        if [ -n "$pi_settings_pkg" ] && [ -r "$pi_settings_pkg" ]; then
-          pi_preflight=$pi_settings_pkg
-        fi
-      fi
+      pi_preflight=${PI_SANDBOX_ROOT:-$pi_sandbox_root}/extensions/sandbox/preflight.mjs
       if [ ! -r "$pi_preflight" ]; then
         printf '[pi-sandbox] FATAL: Mandatory sandbox preflight missing: %s\n' "$pi_preflight" >&2
         printf '[pi-sandbox] Refusing to start Pi with host tools (fail-closed).\n' >&2
-        printf '[pi-sandbox] Run scripts/pi-bootstrap.sh, or use `pi-unsafe` if you explicitly intend to run unsandboxed.\n' >&2
+        printf '[pi-sandbox] Run pi-sandbox bootstrap, or use pi-unsafe if you explicitly intend to run unsandboxed.\n' >&2
         exit 2
       fi
       PI_CODING_AGENT_DIR=${PI_CODING_AGENT_DIR:-$pi_agent_dir} node "$pi_preflight" "$@" || exit $?
@@ -187,6 +168,10 @@ PI_MANAGED_INSTALL_ROOT=$pi_agent_dir/install
 export PI_MANAGED_INSTALL_ROOT
 exec "$pi_release_bin" "$@"
 EOF
+  # Bake this package's root in, shell-quoted (single quotes, embedded ones escaped).
+  local quoted_root
+  quoted_root="'$(printf '%s' "$PI_SANDBOX_ROOT" | sed "s/'/'\\\\''/g")'"
+  ROOT_LITERAL="$quoted_root" perl -0pi -e 's/\@PI_SANDBOX_ROOT\@/$ENV{ROOT_LITERAL}/' "$launcher_tmp"
   chmod 0755 "$launcher_tmp"
   mv -f "$launcher_tmp" "$launcher"
 }

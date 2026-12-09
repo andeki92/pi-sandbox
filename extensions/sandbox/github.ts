@@ -1,9 +1,8 @@
 // GitHub: host-side token resolution, the repository allowlist, and commit identity.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { expandHomePath, loadSandboxConfig, type SandboxFileConfig } from "./config.ts";
+import { expandHomePath, loadSandboxConfig, sandboxConfigDir, type SandboxFileConfig } from "./config.ts";
 
 /** Hosts permitted to receive host-substituted GitHub token headers. */
 export const GITHUB_SECRET_HOSTS: readonly string[] = [
@@ -38,8 +37,7 @@ export function resolveGitHubAuth(
 		return { token: envToken, source: "env:PI_SANDBOX_GH_TOKEN" };
 	}
 
-	const xdgConfig = env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-	const tokenFileSetting = cfg.github.tokenFile ?? path.join(xdgConfig, "sandbox-gh-token");
+	const tokenFileSetting = cfg.github.tokenFile ?? path.join(sandboxConfigDir(env), "gh-token");
 	const resolvedTokenFile = expandHomePath(tokenFileSetting);
 
 	if (fs.existsSync(resolvedTokenFile)) {

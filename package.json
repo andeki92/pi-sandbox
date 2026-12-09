@@ -15,9 +15,6 @@
     "skills": [
       "./skills"
     ],
-    "prompts": [
-      "./prompts"
-    ],
     "changelogPath": "./CHANGELOG.md"
   },
   "scripts": {

@@ -317,13 +317,13 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(
 				[
 					`Gondolin VM: ${activeVm.id}`,
-					`Config: ${activeConfigFiles.length > 0 ? activeConfigFiles.join(" + ") : "(defaults — create ~/.config/sandbox.toml)"}`,
-					`Image: ${activeBackend?.imagePath ?? "alpine-base (run scripts/pi-build-image.sh for git+gh)"}`,
+					`Config: ${activeConfigFiles.length > 0 ? activeConfigFiles.join(" + ") : "(defaults — create ~/.config/pi-sandbox/sandbox.toml)"}`,
+					`Image: ${activeBackend?.imagePath ?? "alpine-base (run `pi-sandbox build-image` for git+gh)"}`,
 					`Backend: ${activeBackend?.vmm ?? "unknown"} (rootfs: ${activeBackend?.rootfsMode ?? "unknown"})`,
 					`Workspace mount: ${realLocalCwd} -> ${activeBackend?.guestWorkspace ?? "/workspace"}`,
 					`Trusted skill mounts (ro): ${activeSkillMounts.length}`,
 					`Guest shell: ${shellPath}`,
-					`GitHub auth (host-substituted placeholder): ${activeGhAuthSource ?? "none (configure [github] in ~/.config/sandbox.toml or sandbox.local.toml)"}`,
+					`GitHub auth (host-substituted placeholder): ${activeGhAuthSource ?? "none (configure [github] in ~/.config/pi-sandbox/sandbox.toml or sandbox.local.toml)"}`,
 					`GitHub repo allowlist: ${activeAllowedRepos.length > 0 ? activeAllowedRepos.join(", ") : "(empty — all GitHub repository access denied)"}`,
 					`Egress policy (${activeEgressSource}): ${activeAllowedHosts.length} allowlisted host(s), internal ranges blocked, synthetic DNS`,
 				].join("\n"),

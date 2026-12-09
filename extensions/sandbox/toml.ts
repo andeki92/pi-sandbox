@@ -1,5 +1,5 @@
 /**
- * Minimal, zero-dependency TOML parser for `~/.config/sandbox.toml`.
+ * Minimal, zero-dependency TOML parser for `~/.config/pi-sandbox/sandbox.toml`.
  *
  * Supports:
  * - `[section]` and `[section.sub]` table headers

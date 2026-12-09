@@ -7,11 +7,10 @@
 
 set -euo pipefail
 
-XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
-TEAM_PKG_DIR="${PI_TEAM_PACKAGE_DIR:-$XDG_DATA/pi-team-package}"
+PI_SANDBOX_ROOT="${PI_SANDBOX_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 IMAGE_TAG="${PI_SANDBOX_IMAGE:-pi-sandbox:latest}"
-BUILD_CFG="$TEAM_PKG_DIR/gondolin-image/build-config.json"
-GONDOLIN_BIN="$TEAM_PKG_DIR/node_modules/.bin/gondolin"
+BUILD_CFG="$PI_SANDBOX_ROOT/image/build-config.json"
+GONDOLIN_BIN="$PI_SANDBOX_ROOT/node_modules/.bin/gondolin"
 
 FORCE=0
 while [[ $# -gt 0 ]]; do
@@ -20,7 +19,7 @@ while [[ $# -gt 0 ]]; do
     --tag)   IMAGE_TAG="$2"; shift 2 ;;
     -h|--help)
       cat <<'EOF'
-Usage: pi-build-image.sh [--force] [--tag REF]
+Usage: pi-sandbox build-image [--force] [--tag REF]
 
 Builds and tags the Gondolin guest image (default: pi-sandbox:latest)
 with git, gh (github-cli), ripgrep, jq, node, python3, and uv.
@@ -28,17 +27,17 @@ EOF
       exit 0
       ;;
     *)
-      printf '[pi-build-image] Unknown argument: %s\n' "$1" >&2
+      printf '[pi-sandbox] Unknown argument: %s\n' "$1" >&2
       exit 1
       ;;
   esac
 done
 
-log()  { printf '[pi-build-image] %s\n' "$*"; }
-die()  { printf '[pi-build-image] ERROR: %s\n' "$*" >&2; exit 1; }
+log()  { printf '[pi-sandbox] %s\n' "$*"; }
+die()  { printf '[pi-sandbox] ERROR: %s\n' "$*" >&2; exit 1; }
 
-[[ -f "$BUILD_CFG" ]] || die "Build config not found: $BUILD_CFG (run ./scripts/pi-bootstrap.sh first)"
-[[ -x "$GONDOLIN_BIN" ]] || die "Gondolin CLI not found at $GONDOLIN_BIN (run ./scripts/pi-bootstrap.sh first)"
+[[ -f "$BUILD_CFG" ]] || die "Build config not found: $BUILD_CFG (run pi-sandbox bootstrap first)"
+[[ -x "$GONDOLIN_BIN" ]] || die "Gondolin CLI not found at $GONDOLIN_BIN (run pi-sandbox bootstrap first)"
 
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in
@@ -152,7 +151,7 @@ manifest.buildId = [
   idHash.slice(20, 32),
 ].join("-");
 fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-console.log(`[pi-build-image] Wrapped x86_64 krun-kernel with ELF64 header (sha256=${sha.slice(0, 12)}...)`);
+console.log(`[pi-sandbox] Wrapped x86_64 krun-kernel with ELF64 header (sha256=${sha.slice(0, 12)}...)`);
 NODE
 fi
 

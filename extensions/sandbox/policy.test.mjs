@@ -35,7 +35,7 @@ extra_allowed_hosts = [
 ]
 
 [github]
-token_file = "~/.config/sandbox-gh-token"
+token_file = "~/.config/pi-sandbox/gh-token"
 use_host_auth = true
 allowed_repos = ["myorg/repo-a", "myorg/service-*"]
 `);
@@ -130,13 +130,12 @@ test("empty file lists never erase grants, but an empty aggregate still denies a
 	}
 });
 
-test("tracked sandbox defaults permit only the dotfiles repository without local overrides", () => {
-	const configPath = new URL("../../../../../.config/sandbox.toml", import.meta.url);
+test("shipped default config grants no GitHub repository", () => {
+	const configPath = new URL("../../config/sandbox.toml", import.meta.url);
 	const cfg = loadSandboxConfig({}, fileURLToPath(configPath), `${fileURLToPath(configPath)}.missing`);
 	assert.equal(cfg.loadedFiles.length, 1);
 	const policy = loadEgressPolicy({}, cfg);
-	assert.deepEqual(policy.allowedGitHubRepos, ["andeki92/dotfiles"]);
-	assert.equal(evaluateGitHubRepoAccess("https://github.com/andeki92/dotfiles.git", policy.allowedGitHubRepos).allowed, true);
+	assert.deepEqual(policy.allowedGitHubRepos, []);
 	assert.equal(evaluateGitHubRepoAccess("https://github.com/example/public.git", policy.allowedGitHubRepos).allowed, false);
 });
 

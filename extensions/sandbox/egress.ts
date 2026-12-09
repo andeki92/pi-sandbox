@@ -5,7 +5,7 @@ import { loadSandboxConfig, type SandboxFileConfig } from "./config.ts";
  * are reachable over mediated HTTP(S). Internal/private/metadata IP ranges are
  * always blocked by Gondolin (`blockInternalRanges: true`).
  *
- * Configured via `~/.config/sandbox.toml` (+ optional `~/.config/sandbox.local.toml`),
+ * Configured via `~/.config/pi-sandbox/sandbox.toml` (+ optional `sandbox.local.toml`),
  * with environment variables taking highest precedence for one-off overrides.
  */
 export const DEFAULT_ALLOWED_HOSTS: readonly string[] = [

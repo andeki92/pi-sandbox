@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# pi-sandbox: set up, update, check and inspect the Gondolin sandbox for Pi.
+set -euo pipefail
+
+# Resolve the package root through any symlink (~/.local/bin/pi-sandbox -> .../bin/pi-sandbox).
+self="${BASH_SOURCE[0]}"
+while [[ -L "$self" ]]; do
+  link="$(readlink "$self")"
+  [[ "$link" == /* ]] && self="$link" || self="$(dirname "$self")/$link"
+done
+PI_SANDBOX_ROOT="$(cd "$(dirname "$self")/.." && pwd -P)"
+export PI_SANDBOX_ROOT
+LIBEXEC="$PI_SANDBOX_ROOT/libexec"
+
+usage() {
+  cat <<'EOF'
+Usage: pi-sandbox <command> [args...]
+
+Commands:
+  bootstrap [--packages FILE]   Install Pi and this package, write settings and the
+                                sandboxed launcher, build the guest image (idempotent)
+  update [--version X.Y.Z]      Install the latest (or given) Pi release; Pi's
+                                `pi update` calls this through selfUpdateCommand
+  build-image [--force]         Build the pi-sandbox:latest guest image
+  check                         Run the launch preflight for the current directory
+  verify                        End-to-end isolation checks (boots a real VM)
+  usage [--days N] [--json]     Summarise local usage telemetry
+  root                          Print the package root
+
+Config: ${PI_SANDBOX_CONFIG_DIR:-~/.config/pi-sandbox}/sandbox.toml (+ sandbox.local.toml)
+EOF
+}
+
+cmd="${1:-}"
+[[ $# -gt 0 ]] && shift
+case "$cmd" in
+  bootstrap)    exec "$LIBEXEC/bootstrap.sh" "$@" ;;
+  update)       exec "$LIBEXEC/self-update.sh" "$@" ;;
+  build-image)  exec "$LIBEXEC/build-image.sh" "$@" ;;
+  check)        exec node "$PI_SANDBOX_ROOT/extensions/sandbox/preflight.mjs" "$@" ;;
+  verify)       exec "$LIBEXEC/verify.sh" "$@" ;;
+  usage)        exec node "$LIBEXEC/usage-report.mjs" "$@" ;;
+  root)         printf '%s\n' "$PI_SANDBOX_ROOT" ;;
+  -h|--help|help|"") usage ;;
+  *) printf 'pi-sandbox: unknown command "%s"\n\n' "$cmd" >&2; usage >&2; exit 2 ;;
+esac

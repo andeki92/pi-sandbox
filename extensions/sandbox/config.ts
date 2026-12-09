@@ -1,4 +1,4 @@
-// Loads ~/.config/sandbox.toml (+ sandbox.local.toml) into one validated config.
+// Loads ~/.config/pi-sandbox/sandbox.toml (+ sandbox.local.toml) into one validated config.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,6 +24,13 @@ export interface SandboxFileConfig {
 		userEmail?: string;
 	};
 	loadedFiles: string[];
+}
+
+/** `$PI_SANDBOX_CONFIG_DIR`, else `$XDG_CONFIG_HOME/pi-sandbox` (default `~/.config/pi-sandbox`). */
+export function sandboxConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+	const explicit = env.PI_SANDBOX_CONFIG_DIR?.trim();
+	if (explicit) return expandHomePath(explicit);
+	return path.join(env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "pi-sandbox");
 }
 
 export function expandHomePath(raw: string, homeDir: string = os.homedir()): string {
@@ -118,7 +125,7 @@ function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void 
 }
 
 /**
- * Loads `~/.config/sandbox.toml` and merges optional `~/.config/sandbox.local.toml`
+ * Loads `sandbox.toml` from the config directory and merges optional `sandbox.local.toml`
  * on top (or a custom path via `PI_SANDBOX_CONFIG` / explicit `configPath`).
  */
 export function loadSandboxConfig(
@@ -126,12 +133,12 @@ export function loadSandboxConfig(
 	configPath?: string,
 	localConfigPath?: string,
 ): SandboxFileConfig {
-	const xdgConfig = env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+	const configDir = sandboxConfigDir(env);
 	const basePath =
 		configPath ??
 		(env.PI_SANDBOX_CONFIG?.trim()
 			? expandHomePath(env.PI_SANDBOX_CONFIG.trim())
-			: path.join(xdgConfig, "sandbox.toml"));
+			: path.join(configDir, "sandbox.toml"));
 
 	const resolvedLocalPath =
 		localConfigPath ??
@@ -140,7 +147,7 @@ export function loadSandboxConfig(
 					path.dirname(basePath),
 					path.basename(basePath).replace(/\.toml$/i, ".local.toml"),
 				)
-			: path.join(xdgConfig, "sandbox.local.toml"));
+			: path.join(configDir, "sandbox.local.toml"));
 
 	const config: SandboxFileConfig = {
 		vm: {},

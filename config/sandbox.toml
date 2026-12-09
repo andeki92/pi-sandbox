@@ -1,49 +1,36 @@
-# Gondolin micro-VM sandbox configuration (~/.config/sandbox.toml).
+# pi-sandbox configuration: ~/.config/pi-sandbox/sandbox.toml
 #
-# Put machine-local or private overrides (such as repo allowlists or enabling
-# host `gh` auth) in ~/.config/sandbox.local.toml (gitignored).
-# Never place raw tokens in tracked dotfiles — use `token_file` (chmod 600)
-# or the PI_SANDBOX_GH_TOKEN environment variable.
+# `pi-sandbox bootstrap` writes this file when none exists. Machine-local or
+# private settings (private repository names, host gh auth) belong in
+# sandbox.local.toml next to it, which is merged on top: lists are combined,
+# scalars are overridden. Never put a raw token in either file — use a 0600
+# token file (default ~/.config/pi-sandbox/gh-token) or PI_SANDBOX_GH_TOKEN.
 
 [vm]
-# Custom Gondolin guest image tag built by scripts/pi-build-image.sh
-# (includes git, gh, ripgrep, jq, node, python3, uv).
+# Guest image built by `pi-sandbox build-image` (git, gh, ripgrep, jq, node, python3, uv).
 image = "pi-sandbox:latest"
-# Backend: "krun" (default on Linux x86_64 / Apple Silicon) or "qemu".
+# Backend: "krun" (default on Linux x86_64 and Apple Silicon) or "qemu".
 # vmm = "krun"
-# Rootfs mode: "readonly" (default, no qemu-img needed) or "cow".
+# Rootfs: "readonly" (default; no qemu-img needed) or "cow".
 # rootfs = "readonly"
 
 [network]
-# Extra HTTPS hostnames appended to the built-in default-deny allowlist
-# (git hosts + standard package registries).
+# HTTPS hosts added to the built-in default-deny allowlist (GitHub + package registries).
 extra_allowed_hosts = []
-# Uncomment to replace the built-in default host allowlist completely:
-# allowed_hosts = ["github.com", "api.github.com", "uploads.github.com", "registry.npmjs.org"]
+# Replace the built-in allowlist entirely:
+# allowed_hosts = ["github.com", "api.github.com", "registry.npmjs.org"]
 
 [github]
-# GitHub CLI (`gh`) and HTTPS `git` authenticate via Gondolin host-side secret
-# substitution: the VM only ever receives an opaque dummy `ghp_` placeholder,
-# never the real token.
-#
-# Recommended: store a fine-grained, repo-scoped PAT in a 0600 file:
-token_file = "~/.config/sandbox-gh-token"
-#
-# Alternative: set `use_host_auth = true` (in ~/.config/sandbox.local.toml)
-# to delegate your host `gh auth token` via placeholder substitution.
-# Pair with `allowed_repos` to limit which repos the VM can touch.
+# The VM only ever sees a random `ghp_` placeholder; the host swaps in the real
+# token for github.com, api.github.com and uploads.github.com only.
+# token_file = "~/.config/pi-sandbox/gh-token"
+# Delegate to the host's `gh auth token` instead (prefer sandbox.local.toml):
 use_host_auth = false
-#
-# Global and local repository allowlists are combined and deduplicated.
-# An empty combined list means NO GitHub access,
-# including public repositories. Put private owner/repo or owner/* rules only
-# in the gitignored ~/.config/sandbox.local.toml, never in tracked defaults.
-# Enforced regardless of client (gh, git, curl) or authentication.
-# GraphQL and unscoped API/object endpoints are always blocked; use gh api
-# with repository-scoped REST endpoints instead of gh pr create.
-allowed_repos = ["andeki92/dotfiles"]
+# Repositories the VM may reach, as "owner/repo" or "owner/*". Combined across
+# files. Empty means NO GitHub access, public repositories included.
+allowed_repos = []
 
 [git]
-# Optional commit author overrides inside the VM (defaults to host `git config`).
+# Commit identity inside the VM (defaults to the host's `git config`).
 # user_name = ""
 # user_email = ""

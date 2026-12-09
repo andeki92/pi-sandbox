@@ -1,26 +1,25 @@
 #!/usr/bin/env bash
-# End-to-end verification of the Pi Gondolin sandbox, fail-closed guarantees,
-# codemode default, and metadata-only usage insights JSONL + report.
+# pi-sandbox verify: end-to-end checks of this package against a real VM —
+# fail-closed launch, isolation, egress and GitHub policy, the installed
+# launcher and settings, and metadata-only usage telemetry.
 #
-# Never touches real ~/.kube, ~/.oci, or ~/.ssh — uses temporary decoy files
-# and decoy environment variables exclusively.
+# Hermetic: sessions run with a throwaway agent dir that loads this checkout,
+# a decoy HOME and decoy credentials. Real ~/.kube, ~/.oci, ~/.ssh are never read.
 
 set -euo pipefail
 
 REAL_HOME="$HOME"
-AGENT_DIR="${PI_CODING_AGENT_DIR:-$REAL_HOME/.pi/agent}"
-XDG_DATA="${XDG_DATA_HOME:-$REAL_HOME/.local/share}"
+REAL_AGENT_DIR="${PI_CODING_AGENT_DIR:-$REAL_HOME/.pi/agent}"
 XDG_CACHE="${XDG_CACHE_HOME:-$REAL_HOME/.cache}"
-TEAM_PKG_DIR="${PI_TEAM_PACKAGE_DIR:-$XDG_DATA/pi-team-package}"
+ROOT="${PI_SANDBOX_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 BIN_DIR="${PI_BIN_DIR:-$REAL_HOME/.local/bin}"
 
 export PATH="$BIN_DIR:$PATH"
 # Run from inside `pi-unsafe`, every check would inherit the escape hatch.
 unset PI_SANDBOX_UNSAFE
 
-command -v pi >/dev/null 2>&1 || { echo "FAIL: pi not found on PATH (run ./scripts/pi-bootstrap.sh first)" >&2; exit 1; }
+command -v pi >/dev/null 2>&1 || { echo "FAIL: pi not found on PATH (run pi-sandbox bootstrap first)" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "FAIL: node not found on PATH" >&2; exit 1; }
-command -v pi-usage-report >/dev/null 2>&1 || { echo "FAIL: pi-usage-report not found on PATH" >&2; exit 1; }
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pi-sandbox-verify.XXXXXX")"
 trap 'rm -rf "$WORK_TMP"' EXIT
@@ -30,8 +29,13 @@ DECOY_HOME="$WORK_TMP/decoy-home"
 WORKSPACE="$WORK_TMP/demo-repo"
 USAGE_LOG="$WORK_TMP/usage.jsonl"
 
-mkdir -p "$DECOY_HOME/.kube" "$DECOY_HOME/.oci" "$DECOY_HOME/.local/share" "$WORKSPACE/.git"
-ln -s "$TEAM_PKG_DIR" "$DECOY_HOME/.local/share/pi-team-package"
+mkdir -p "$DECOY_HOME/.kube" "$DECOY_HOME/.oci" "$WORKSPACE/.git"
+# Sessions load this checkout from a throwaway agent dir, through the real
+# launcher (PI_SANDBOX_ROOT points its preflight here too).
+AGENT_DIR="$WORK_TMP/agent"
+mkdir -p "$AGENT_DIR"
+printf '{"defaultProjectTrust":"ask","packages":["%s"]}\n' "$ROOT" > "$AGENT_DIR/settings.json"
+export PI_SANDBOX_ROOT="$ROOT"
 printf 'DECOY_KUBE_SECRET_12345\n' > "$DECOY_HOME/.kube/config"
 printf 'DECOY_OCI_SECRET_67890\n' > "$DECOY_HOME/.oci/config"
 printf 'WORKSPACE_OK_SENTINEL\n' > "$WORKSPACE/hello.txt"
@@ -42,10 +46,10 @@ ok()   { printf 'PASS: %s\n' "$1"; pass=$((pass + 1)); }
 bad()  { printf 'FAIL: %s\n' "$1" >&2; fail=$((fail + 1)); }
 
 printf '=== 1. Unit tests for sandbox policy & usage schema ===\n'
-if (cd "$TEAM_PKG_DIR" && npm test); then
-  ok "Team package unit tests passed"
+if (cd "$ROOT" && npm test); then
+  ok "unit tests passed"
 else
-  bad "Team package unit tests failed"
+  bad "unit tests failed"
 fi
 
 printf '\n=== 2. Fail-closed checks (broken Gondolin prerequisites) ===\n'
@@ -101,7 +105,7 @@ set +e
 FAIL_OUT4="$(
   cd "$WORKSPACE" && \
   PI_CODING_AGENT_DIR="$AGENT_DIR" \
-  PI_TEAM_PACKAGE_DIR="$WORK_TMP/missing-package" \
+  PI_SANDBOX_ROOT="$WORK_TMP/missing-package" \
   PI_USAGE_LOG_PATH="$USAGE_LOG.failtest4" \
   pi --mode rpc --no-session </dev/null 2>&1
 )"
@@ -116,14 +120,14 @@ fi
 # Broken @earendil-works/gondolin import (preflight exists, settings points to it, node_modules absent)
 BROKEN_PKG="$WORK_TMP/broken-pkg"
 BROKEN_AGENT="$WORK_TMP/broken-agent"
-mkdir -p "$BROKEN_PKG/extensions/gondolin-sandbox" "$BROKEN_AGENT"
-cp "$TEAM_PKG_DIR/extensions/gondolin-sandbox/"{preflight.mjs,policy.ts,toml.ts,index.ts} "$BROKEN_PKG/extensions/gondolin-sandbox/"
+mkdir -p "$BROKEN_PKG/extensions" "$BROKEN_AGENT"
+cp -R "$ROOT/extensions/sandbox" "$BROKEN_PKG/extensions/sandbox"
 printf '{"packages":["%s"]}\n' "$BROKEN_PKG" > "$BROKEN_AGENT/settings.json"
 set +e
 FAIL_OUT4B="$(
   cd "$WORKSPACE" && \
   PI_CODING_AGENT_DIR="$BROKEN_AGENT" \
-  PI_TEAM_PACKAGE_DIR="$BROKEN_PKG" \
+  PI_SANDBOX_ROOT="$BROKEN_PKG" \
   PI_USAGE_LOG_PATH="$USAGE_LOG.failtest4b" \
   pi --mode rpc --no-session </dev/null 2>&1
 )"
@@ -156,10 +160,11 @@ RPC_RESULTS="$WORK_TMP/rpc-results.json"
 
 # Drive sandbox config via tracked-style defaults, local scope, and a 0600 token_file.
 DECOY_CFG_DIR="$DECOY_HOME/.config"
-mkdir -p "$DECOY_CFG_DIR"
-printf 'DECOY_SCOPED_GH_SECRET_NEVER_IN_VM\n' > "$DECOY_CFG_DIR/sandbox-gh-token"
-chmod 600 "$DECOY_CFG_DIR/sandbox-gh-token"
-cat > "$DECOY_CFG_DIR/sandbox.toml" <<EOF
+SANDBOX_CFG="$DECOY_CFG_DIR/pi-sandbox"
+mkdir -p "$SANDBOX_CFG"
+printf 'DECOY_SCOPED_GH_SECRET_NEVER_IN_VM\n' > "$SANDBOX_CFG/gh-token"
+chmod 600 "$SANDBOX_CFG/gh-token"
+cat > "$SANDBOX_CFG/sandbox.toml" <<EOF
 [vm]
 image = "pi-sandbox:latest"
 
@@ -167,11 +172,11 @@ image = "pi-sandbox:latest"
 extra_allowed_hosts = []
 
 [github]
-token_file = "$DECOY_CFG_DIR/sandbox-gh-token"
+token_file = "$SANDBOX_CFG/gh-token"
 use_host_auth = false
 allowed_repos = []
 EOF
-cat > "$DECOY_CFG_DIR/sandbox.local.toml" <<EOF
+cat > "$SANDBOX_CFG/sandbox.local.toml" <<EOF
 [github]
 allowed_repos = ["octocat/Hello-World"]
 EOF
@@ -307,7 +312,8 @@ try {
 }
 NODE
 
-node - "$RPC_RESULTS" <<'NODE'
+set +e
+RPC_OUT="$(node - "$RPC_RESULTS" 2>&1 <<'NODE'
 import fs from "node:fs";
 
 const { checks } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
@@ -345,34 +351,46 @@ assertCheck("non-allowlisted host (example.com) blocked", /403|Forbidden|denied|
 assertCheck("allowlisted registry (registry.npmjs.org) reachable", rc("allowedHost") === 0 && out("allowedHost").includes("{}"), out("allowedHost"));
 
 const cmdNames = (checks.commands?.data?.commands ?? []).map((c) => c.name);
-assertCheck("team package skill & prompt loaded", cmdNames.includes("skill:sandbox-pr-workflow") && cmdNames.includes("diff-review"), JSON.stringify(cmdNames));
+assertCheck("package skill loaded", cmdNames.includes("skill:sandbox-pr-workflow"), JSON.stringify(cmdNames));
 
 if (failures > 0) process.exit(1);
 NODE
-RPC_STATUS=$?
-if [[ $RPC_STATUS -eq 0 ]]; then
-  pass=$((pass + 20))
-else
-  fail=$((fail + 1))
-fi
+)"
+set -e
+printf '%s\n' "$RPC_OUT"
+pass=$((pass + $(grep -c '^PASS:' <<<"$RPC_OUT" || true)))
+fail=$((fail + $(grep -c '^FAIL:' <<<"$RPC_OUT" || true)))
 
-printf '\n=== 4. Verify Pi settings (codemode on by default + defaultProjectTrust=ask) ===\n'
-if node - "$AGENT_DIR/settings.json" <<'NODE'
+printf '\n=== 4. Installed setup (%s) ===\n' "$REAL_AGENT_DIR"
+if node - "$REAL_AGENT_DIR/settings.json" <<'NODE'
 import fs from "node:fs";
-const settings = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-if (settings.defaultProjectTrust !== "ask") throw new Error("defaultProjectTrust !== ask");
-if (!Array.isArray(settings.defaultTools) || !settings.defaultTools.includes("+codemode")) {
-  throw new Error("defaultTools does not include +codemode");
-}
-if (settings.codemode?.mode !== "on") throw new Error("codemode.mode !== on");
+const s = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (s.defaultProjectTrust !== "ask") throw new Error("defaultProjectTrust is not ask");
+if (!JSON.stringify(s.selfUpdateCommand ?? "").includes("pi-sandbox")) throw new Error("selfUpdateCommand does not go through pi-sandbox");
+const pkgs = (s.packages ?? []).map((p) => (typeof p === "string" ? p : p?.source));
+if (!pkgs.some((p) => /pi-sandbox(@[^/]*)?$/.test(p ?? ""))) throw new Error("pi-sandbox is not in packages");
 NODE
 then
-  ok "settings.json has defaultProjectTrust=ask and codemode on by default"
+  ok "settings.json loads pi-sandbox, asks for project trust, and updates through pi-sandbox"
 else
-  bad "settings.json missing required defaults"
+  bad "settings.json is not set up by pi-sandbox bootstrap"
+fi
+if grep -q 'preflight.mjs' "$REAL_AGENT_DIR/bin/pi" 2>/dev/null; then
+  ok "managed launcher ($REAL_AGENT_DIR/bin/pi) runs the sandbox preflight"
+else
+  bad "managed launcher lacks the sandbox preflight (Pi's own updater replaced it?): run pi-sandbox update"
+fi
+set +e
+UPDATE_OUT="$("$ROOT/libexec/self-update.sh" --version 'not-a-version' 2>&1)"
+UPDATE_RC=$?
+set -e
+if [[ $UPDATE_RC -ne 0 ]] && grep -q 'invalid Pi version' <<<"$UPDATE_OUT"; then
+  ok "pi-sandbox update rejects a malformed version"
+else
+  bad "pi-sandbox update accepted a malformed version (exit $UPDATE_RC): $UPDATE_OUT"
 fi
 
-printf '\n=== 5. Verify usage insights JSONL (metadata-only) & pi-usage-report ===\n'
+printf '\n=== 5. Usage telemetry (metadata-only) ===\n'
 if [[ -s "$USAGE_LOG" ]]; then
   if node - "$USAGE_LOG" "$DECOY_HOME" "$REAL_HOME" <<'NODE'
 import fs from "node:fs";
@@ -405,34 +423,13 @@ NODE
     bad "usage.jsonl validation failed"
   fi
 
-  if pi-usage-report --file "$USAGE_LOG"; then
-    ok "pi-usage-report rendered summary cleanly"
+  if node "$ROOT/libexec/usage-report.mjs" --file "$USAGE_LOG"; then
+    ok "pi-sandbox usage rendered the summary"
   else
-    bad "pi-usage-report failed"
+    bad "pi-sandbox usage failed"
   fi
 else
   bad "usage.jsonl was not created at $USAGE_LOG"
-fi
-
-printf '\n=== 6. Verify updates keep the sandboxed launcher ===\n'
-if grep -q 'preflight.mjs' "$AGENT_DIR/bin/pi" 2>/dev/null; then
-  ok "managed launcher ($AGENT_DIR/bin/pi) runs the sandbox preflight"
-else
-  bad "managed launcher lacks the sandbox preflight (Pi's stock updater replaced it?): run pi-self-update --sync"
-fi
-if grep -q 'pi-self-update' "$AGENT_DIR/settings.json" 2>/dev/null; then
-  ok "settings.json routes pi update through pi-self-update"
-else
-  bad "settings.json selfUpdateCommand is not pi-self-update, so pi update would drop the sandbox preflight"
-fi
-set +e
-UPDATE_OUT="$(pi-self-update --version 'not-a-version' 2>&1)"
-UPDATE_RC=$?
-set -e
-if [[ $UPDATE_RC -ne 0 ]] && grep -q 'invalid Pi version' <<<"$UPDATE_OUT"; then
-  ok "pi-self-update rejects a malformed version"
-else
-  bad "pi-self-update accepted a malformed version (exit $UPDATE_RC): $UPDATE_OUT"
 fi
 
 printf '\n=== Summary: %d passed, %d failed ===\n' "$pass" "$fail"

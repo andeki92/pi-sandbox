@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * pi-usage-report — summarises metadata-only Pi usage JSONL events.
+ * pi-sandbox usage — summarises metadata-only Pi usage JSONL events.
  */
 
 import fs from "node:fs";
@@ -32,7 +32,7 @@ function parseArgs(argv) {
 		} else if (token === "-h" || token === "--help") {
 			console.log(
 				[
-					"Usage: pi-usage-report [--file PATH] [--days N] [--json]",
+					"Usage: pi-sandbox usage [--file PATH] [--days N] [--json]",
 					"",
 					"Summarises local Pi usage JSONL metadata (sessions/day, models, tokens,",
 					"cost, tools, skills, and sandbox-off sessions).",
