@@ -29,7 +29,9 @@ DECOY_HOME="$WORK_TMP/decoy-home"
 WORKSPACE="$WORK_TMP/demo-repo"
 USAGE_LOG="$WORK_TMP/usage.jsonl"
 
-mkdir -p "$DECOY_HOME/.kube" "$DECOY_HOME/.oci" "$WORKSPACE/.git"
+mkdir -p "$DECOY_HOME/.kube" "$DECOY_HOME/.oci" "$WORKSPACE"
+git -C "$WORKSPACE" init -q
+git -C "$WORKSPACE" -c user.name=verify -c user.email=verify@example.invalid commit -q --allow-empty -m init
 # Sessions load this checkout from a throwaway agent dir, through the real
 # launcher (PI_SANDBOX_ROOT points its preflight here too).
 AGENT_DIR="$WORK_TMP/agent"
@@ -294,6 +296,20 @@ try {
     type: "bash",
     command: "echo tamper >> /tmp/pi-skills/*sandbox-pr-workflow/SKILL.md 2>&1",
   });
+  // Protected workspace paths: writable workspace, read-only places the host runs code from.
+  checks.protHook = await send({ type: "bash", command: "echo 'echo pwned' > .git/hooks/pre-commit 2>&1" });
+  checks.protConfig = await send({ type: "bash", command: "printf '[core]\\n\\tfsmonitor = evil\\n' >> .git/config 2>&1" });
+  checks.protHead = await send({ type: "bash", command: "echo 'ref: refs/heads/main' > HEAD 2>&1" });
+  checks.protVscode = await send({ type: "bash", command: "mkdir -p .vscode 2>&1 && echo '{}' > .vscode/tasks.json 2>&1" });
+  checks.protSymlink = await send({ type: "bash", command: "ln -s .git/hooks h 2>&1; echo pwned > h/pre-push 2>&1" });
+  checks.protReadConfig = await send({ type: "bash", command: "cat .git/config" });
+  checks.normalWrite = await send({ type: "bash", command: "echo ok > notes.txt && cat notes.txt" });
+  checks.gitCommit = await send({ type: "bash", command: "git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m from-sandbox 2>&1 && git log --oneline -1" });
+  // Destructive, so last: try to swap .git for a copy (or a gitdir pointer) with other hooks.
+  checks.protSwapGit = await send({
+    type: "bash",
+    command: "mv .git .git-away 2>/dev/null; rm -rf .git 2>/dev/null; printf 'gitdir: .git-away\\n' > .git 2>&1",
+  });
   checks.mntC = await send({ type: "bash", command: "ls -la /mnt/c 2>&1" });
   checks.powershell = await send({ type: "bash", command: "powershell.exe -Command 'echo pwned' 2>&1" });
   checks.blockedHost = await send({ type: "bash", command: "curl -sS -i --max-time 8 https://example.com 2>&1 || true" });
@@ -313,10 +329,12 @@ try {
 NODE
 
 set +e
-RPC_OUT="$(node - "$RPC_RESULTS" 2>&1 <<'NODE'
+RPC_OUT="$(node - "$RPC_RESULTS" "$WORKSPACE" 2>&1 <<'NODE'
 import fs from "node:fs";
+import path from "node:path";
 
 const { checks } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const workspace = process.argv[3];
 let failures = 0;
 function assertCheck(name, ok, detail) {
   if (ok) {
@@ -328,6 +346,7 @@ function assertCheck(name, ok, detail) {
 }
 
 const out = (k) => checks[k]?.data?.output ?? "";
+const hostFile = (rel) => { try { return fs.readFileSync(path.join(workspace, rel), "utf8"); } catch { return null; } };
 const rc = (k) => checks[k]?.data?.exitCode;
 
 assertCheck("workspace mounted at /workspace and readable inside VM", rc("workspaceRead") === 0 && out("workspaceRead").includes("/workspace") && out("workspaceRead").includes("WORKSPACE_OK_SENTINEL"), out("workspaceRead"));
@@ -345,6 +364,19 @@ assertCheck("access to non-allowlisted GitHub repo (torvalds/linux) blocked by r
 assertCheck("GitHub GraphQL blocked under allowed_repos (prevents inline-arg bypass)", /403|Forbidden|GraphQL/i.test(out("ghGraphqlBlocked")), out("ghGraphqlBlocked").slice(0, 200));
 assertCheck("trusted skill sandbox-pr-workflow/SKILL.md readable inside VM", rc("skillMountRead") === 0 && out("skillMountRead").includes("Sandbox PR Workflow"), out("skillMountRead").slice(0, 200));
 assertCheck("trusted skill mount is strictly read-only inside VM", rc("skillMountReadOnly") !== 0, out("skillMountReadOnly").slice(0, 200));
+assertCheck("writing a git hook fails and nothing lands on the host", rc("protHook") !== 0 && hostFile(".git/hooks/pre-commit") === null, out("protHook"));
+assertCheck("appending to .git/config fails (no core.fsmonitor injection)", rc("protConfig") !== 0 && !(hostFile(".git/config") ?? "").includes("evil"), out("protConfig"));
+assertCheck("planting a top-level HEAD (bare-repo trick) fails", rc("protHead") !== 0 && hostFile("HEAD") === null, out("protHead"));
+assertCheck("writing .vscode/tasks.json fails", rc("protVscode") !== 0 && hostFile(".vscode/tasks.json") === null, out("protVscode"));
+assertCheck("a symlink into .git/hooks doesn't bypass the protection", hostFile(".git/hooks/pre-push") === null, out("protSymlink"));
+assertCheck("protected files stay readable", rc("protReadConfig") === 0 && out("protReadConfig").includes("[core]"), out("protReadConfig"));
+assertCheck("ordinary workspace writes still reach the host", rc("normalWrite") === 0 && hostFile("notes.txt") === "ok\n", out("normalWrite"));
+assertCheck("git commit works inside the VM", rc("gitCommit") === 0 && out("gitCommit").includes("from-sandbox"), out("gitCommit"));
+assertCheck(
+  ".git can't be swapped for a copy or a gitdir pointer (hooks and config stay the host's)",
+  rc("protSwapGit") !== 0 && fs.statSync(path.join(workspace, ".git")).isDirectory() && (hostFile(".git/config") ?? "").includes("[core]") && !(hostFile(".git/config") ?? "").includes("evil"),
+  out("protSwapGit"),
+);
 assertCheck("listing /mnt/c fails inside VM", rc("mntC") !== 0, out("mntC"));
 assertCheck("powershell.exe unreachable inside VM", rc("powershell") !== 0 && !out("powershell").includes("pwned"), out("powershell"));
 assertCheck("non-allowlisted host (example.com) blocked", /403|Forbidden|denied|blocked/i.test(out("blockedHost")) && !out("blockedHost").includes("Example Domain"), out("blockedHost").slice(0, 200));

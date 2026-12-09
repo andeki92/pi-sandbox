@@ -40,6 +40,16 @@ allow = []
 ask = []
 deny = []
 
+[workspace]
+# The project is mounted read-write, except paths the host later runs code
+# from, which the guest can read but not change: .git/hooks, .git/config and
+# .git itself (any depth), .vscode, .idea, .pi, .claude, .codex, .cursor,
+# .agents, and top-level HEAD, .mcp.json, mise.toml and shell startup files.
+# Add more here (relative paths, everything under them), e.g. "Makefile".
+# Everything else stays writable and deletable, git history included: add
+# ".git/objects" and ".git/refs" for a read-only history (commits then fail).
+protect = []
+
 [git]
 # Commit identity inside the VM (defaults to the host's `git config`).
 # user_name = ""

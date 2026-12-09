@@ -23,6 +23,10 @@ export interface SandboxFileConfig {
 		userName?: string;
 		userEmail?: string;
 	};
+	/** Extra workspace paths (relative, with everything under them) the guest may read but not write. */
+	workspace: {
+		protect: string[];
+	};
 	/** Host-side tools: deny > ask > allow; anything unlisted is denied. Combined across files. */
 	tools: {
 		allow: string[];
@@ -39,6 +43,7 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
 	github: ["token_file", "use_host_auth", "allowed_repos"],
 	git: ["user_name", "user_email"],
 	tools: ["allow", "ask", "deny"],
+	workspace: ["protect"],
 };
 
 function assertKnownKeys(table: TomlTable): void {
@@ -155,6 +160,18 @@ function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void 
 		if (userEmail !== undefined) target.git.userEmail = userEmail;
 	}
 
+	const workspace = expectTable(table.workspace, "workspace");
+	if (workspace) {
+		const protect = expectOptionalStringArray(workspace.protect, "workspace.protect");
+		for (const entry of protect ?? []) {
+			const parts = entry.split("/").filter(Boolean);
+			if (parts.length === 0 || parts.includes("..") || entry.startsWith("/") || entry.startsWith("~")) {
+				throw new Error(`Invalid workspace.protect entry ${JSON.stringify(entry)}: use a path relative to the project.`);
+			}
+		}
+		if (protect) target.workspace.protect = [...target.workspace.protect, ...protect];
+	}
+
 	const tools = expectTable(table.tools, "tools");
 	if (tools) {
 		for (const key of ["allow", "ask", "deny"] as const) {
@@ -194,6 +211,7 @@ export function loadSandboxConfig(
 		network: { extraAllowedHosts: [] },
 		github: {},
 		git: {},
+		workspace: { protect: [] },
 		tools: { allow: [], ask: [], deny: [] },
 		loadedFiles: [],
 	};

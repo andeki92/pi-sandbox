@@ -47,6 +47,7 @@ import {
 	resolveGitHubAuth,
 	resolveHostGitIdentity,
 } from "./policy.ts";
+import { protectWorkspace } from "./protect.ts";
 import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -213,7 +214,8 @@ export default function (pi: ExtensionAPI) {
 		);
 
 		const vfsMounts: Record<string, VirtualProvider> = {
-			[backend.guestWorkspace]: new RealFSProvider(realLocalCwd),
+			// Read-write, except paths the host later runs code from (protect.ts).
+			[backend.guestWorkspace]: protectWorkspace(new RealFSProvider(realLocalCwd), sandboxConfig.workspace.protect),
 		};
 		for (const mount of skillMounts) {
 			vfsMounts[mount.guestDir] = new ReadonlyProvider(new RealFSProvider(mount.realHostDir));
@@ -428,7 +430,7 @@ export default function (pi: ExtensionAPI) {
 				...event.systemPromptOptions.sections,
 				gondolin_sandbox: [
 					`Built-in file and shell tools run inside an isolated Gondolin Linux micro-VM (${activeBackend?.vmm ?? "krun"}, image ${activeBackend?.imagePath ?? "alpine-base"}).`,
-					`The project working directory is mounted read-write at ${workspace}.`,
+					`The project working directory is mounted read-write at ${workspace}, except paths the host runs code from: .git/hooks, .git/config and the .git directory itself, .vscode, .idea, .pi, .claude, .agents, .mcp.json, mise.toml and shell startup files are read-only (writes fail with EACCES). Ask the user to change those; clone other repositories under /tmp, not into the project.`,
 					ghNote,
 					"Use gh-first GitHub workflows. Repository access is host-enforced for every client; an empty combined allowed_repos denies all GitHub access. GraphQL and repository discovery are blocked; use repository-scoped gh api REST calls.",
 					"Tools other than the built-in file and shell tools run on the host; the sandbox blocks those not allowed in its [tools] policy. A blocked tool stays blocked: do not retry it or work around it.",
