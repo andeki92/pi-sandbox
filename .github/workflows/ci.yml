@@ -51,12 +51,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: KVM and image tools
+      - name: KVM and image tools (and ripgrep, for the unit tests verify runs)
         run: |
           test -e /dev/kvm
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-          sudo apt-get update -q && sudo apt-get install -yq e2fsprogs cpio lz4
+          sudo apt-get update -q && sudo apt-get install -yq e2fsprogs cpio lz4 ripgrep
           test -r /dev/kvm -a -w /dev/kvm
       - name: bootstrap
         run: |
