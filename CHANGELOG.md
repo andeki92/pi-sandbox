@@ -1,13 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## Unreleased
 
-### Changed
-- Guest `grep` and `find` run ripgrep in the VM instead of walking every file through the file API. They honour `.gitignore` as Pi's host tools do and skip `.git`, so a search no longer reads gitignored trees such as worktrees or build output (#6).
+- Add a `release` skill and `scripts/release.mjs`, with tests: releases come only from a green, verified `main`, and published tags are never moved.
+- Run `pi-sandbox verify` in CI against a real VM on Linux.
+- Guest `grep` and `find` run the image's ripgrep instead of walking every file through the VM's file API. They honour `.gitignore` as Pi's host tools do and skip `.git`, so a search no longer reads gitignored trees such as worktrees or build output (#6).
 - On an image without ripgrep (the `alpine-base` fallback), guest `grep` and `find` fail with an error naming `pi-sandbox build-image` instead of walking the tree.
-
-### Added
-- `pi-sandbox verify` checks that guest `grep` and `find` return nothing from a large gitignored directory and finish within 30 s.
+- `pi-sandbox verify` checks that guest `grep` and `find` return nothing from a large gitignored directory, finish within 30 s, and run the image's ripgrep even when a host command is named `rg`.
 
 ## [0.2.0] - 2026-12-09
 
