@@ -25,13 +25,17 @@
       "patch",
       "python3",
       "ripgrep",
-      "uv"
+      "uv",
+      "tini"
     ],
     "initramfsPackages": [],
     "krunfwVersion": "v5.2.1"
   },
   "rootfs": {
     "label": "gondolin-root"
+  },
+  "init": {
+    "rootfsInitExtra": "./rootfs-init-extra.sh"
   },
   "runtimeDefaults": {
     "rootfsMode": "readonly"

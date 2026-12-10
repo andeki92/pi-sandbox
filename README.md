@@ -47,7 +47,7 @@ pi-sandbox verify
 - creates `~/.config/pi-sandbox/sandbox.toml` if missing;
 - sets `defaultProjectTrust: "ask"` and routes `pi update` through `pi-sandbox update`;
 - registers itself in Pi's settings as `git:github.com/andeki92/pi-sandbox@<tag>`, so Pi keeps it at that ref;
-- builds the `pi-sandbox:latest` guest image (Alpine with git, gh, ripgrep, jq, node, python3, uv).
+- builds the `pi-sandbox:latest` guest image (Alpine with git, gh, ripgrep, jq, node, python3, uv, and tini as PID 1 to reap orphaned processes).
 
 `--packages FILE` also pins and installs extra Pi packages from a JSON list.
 

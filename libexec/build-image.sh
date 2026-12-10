@@ -2,6 +2,7 @@
 # Build and tag the Gondolin guest image (`pi-sandbox:latest`) containing
 # git, gh (GitHub CLI), ripgrep, jq, node, python3, and uv, plus
 # pre-baked /etc/gitconfig (gh HTTPS credential helper) and /workspace mount point.
+# tini runs as PID 1 and reaps orphaned processes (image/rootfs-init-extra.sh).
 #
 # Safe to re-run; pass --force to rebuild even when pi-sandbox:latest already exists.
 
@@ -22,7 +23,8 @@ while [[ $# -gt 0 ]]; do
 Usage: pi-sandbox build-image [--force] [--tag REF]
 
 Builds and tags the Gondolin guest image (default: pi-sandbox:latest)
-with git, gh (github-cli), ripgrep, jq, node, python3, and uv.
+with git, gh (github-cli), ripgrep, jq, node, python3, and uv, and tini
+as PID 1 to reap orphaned processes.
 EOF
       exit 0
       ;;

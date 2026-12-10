@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The guest image runs `sandboxd` under `tini`, which as PID 1 reaps orphaned processes. `sandboxd` waits only for the processes it starts, so every orphan stayed a zombie until the process table filled and nothing new could start; one `npm test` left about 440 (#15). Existing installs get it with `pi-sandbox build-image --force`; an image without `/sbin/tini` (the `alpine-base` fallback) behaves as before.
+- `pi-sandbox verify` checks that 200 orphaned guest processes leave no zombies behind.
+
 ## [0.3.0] - 2026-12-09
 
 - Add a `release` skill and `scripts/release.mjs`, with tests: releases come only from a green, verified `main`, and published tags are never moved.
