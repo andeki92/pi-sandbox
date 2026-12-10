@@ -59,6 +59,9 @@ const STATE_DIR = path.resolve(stateDir(env));
 const STATE_FILE = path.join(STATE_DIR, `upgrade-${crypto.createHash("sha256").update(ROOT).digest("hex").slice(0, 16)}.json`);
 // One lock for every install: they share the guest image store.
 const LOCK_DIR = path.join(STATE_DIR, "upgrade.lock");
+// Taken only while removing an abandoned upgrade lock.
+const RECOVERY_DIR = path.join(STATE_DIR, "upgrade.lock.recovery");
+const RECOVERY_GRACE_MS = 30_000;
 const CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
@@ -75,6 +78,20 @@ class Unreachable extends Error {}
 /** Another update still holds the lock: its install may be incomplete, so no session should start yet. */
 class Busy extends Error {}
 const say = (msg) => process.stderr.write(`[pi-sandbox] ${msg}\n`);
+
+/**
+ * The environment every step runs with: paths a session resolves from its launch
+ * directory, resolved from here, since steps run from the checkout or a temporary
+ * directory. A relative one would otherwise name another file, or another install.
+ */
+const STEP_ENV = (() => {
+	const resolved = { ...env, PI_SANDBOX_ROOT: ROOT, PI_CODING_AGENT_DIR: AGENT_DIR, PI_SANDBOX_STATE_DIR: STATE_DIR };
+	for (const key of ["PI_SANDBOX_CONFIG", "PI_SANDBOX_CONFIG_DIR", "PI_SANDBOX_QEMU_PATH", "GONDOLIN_KRUN_RUNNER", "PI_SANDBOX_KVM_DEVICE"]) {
+		const value = env[key]?.trim();
+		if (value) resolved[key] = path.resolve(expandHomePath(value));
+	}
+	return resolved;
+})();
 
 function run(cmd, args, opts = {}) {
 	return spawnSync(cmd, args, { encoding: "utf8", ...opts });
@@ -227,7 +244,7 @@ function managedImage() {
  * updater that was killed.
  */
 function step(name, cmd, args, opts = {}) {
-	const options = { cwd: ROOT, ...opts, env: { ...env, PI_SANDBOX_ROOT: ROOT, ...opts.env } };
+	const options = { cwd: ROOT, ...opts, env: { ...STEP_ENV, ...opts.env } };
 	const argv = env.PI_SANDBOX_UPGRADE_STEP ? [env.PI_SANDBOX_UPGRADE_STEP, name, ...args] : [cmd, ...args];
 	// A step whose pid can't be recorded doesn't start: an unrecorded step could outlive its lock.
 	const r = run("/bin/sh", ["-c", 'printf %s "$$" > "$0" || exit 97; exec "$@"', path.join(LOCK_DIR, "step"), ...argv], options);
@@ -246,12 +263,7 @@ function launcherAndCheck() {
 	// From a directory the preflight accepts as a workspace.
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-upgrade-"));
 	try {
-		// Relative config paths mean the launch directory, as in a session: keep them meaning that from here.
-		const config = {};
-		for (const key of ["PI_SANDBOX_CONFIG", "PI_SANDBOX_CONFIG_DIR"]) {
-			if (env[key]?.trim()) config[key] = path.resolve(expandHomePath(env[key].trim()));
-		}
-		step("check", "node", [path.join(ROOT, "extensions", "sandbox", "preflight.mjs")], { cwd, env: { PI_CODING_AGENT_DIR: AGENT_DIR, ...config } });
+		step("check", "node", [path.join(ROOT, "extensions", "sandbox", "preflight.mjs")], { cwd });
 	} finally {
 		fs.rmSync(cwd, { recursive: true, force: true });
 	}
@@ -263,7 +275,7 @@ function launcherAndCheck() {
  * to Gondolin's registry, which could stall the launch. Bounded all the same.
  */
 function managedImagePresent() {
-	if (env.PI_SANDBOX_UPGRADE_STEP) return run(env.PI_SANDBOX_UPGRADE_STEP, ["image-present"], { env }).status === 0;
+	if (env.PI_SANDBOX_UPGRADE_STEP) return run(env.PI_SANDBOX_UPGRADE_STEP, ["image-present"], { env: STEP_ENV }).status === 0;
 	const r = run(path.join(ROOT, "node_modules", ".bin", "gondolin"), ["image", "ls"], { timeout: 10_000 });
 	if (r.error || r.status !== 0) return true;
 	// Lines read "<tag>  aarch64=<build id> x86_64=<build id>": the tag, built for this machine.
@@ -406,6 +418,44 @@ async function withLock(fn) {
 		}
 		return !zombie(pid);
 	};
+	const stepOf = () => {
+		try {
+			return Number(fs.readFileSync(path.join(LOCK_DIR, "step"), "utf8"));
+		} catch {
+			return undefined;
+		}
+	};
+	/**
+	 * Remove an abandoned lock without ever moving a live one. Recovery is exclusive (one
+	 * recoverer at a time, by its own lock), and under it the lock is checked again: while
+	 * the abandoned lock is in place nobody can take it, so if it still has the dead owner
+	 * found, it is still that lock. A recovery lock older than RECOVERY_GRACE_MS belonged
+	 * to a recoverer that died; recovery itself takes milliseconds. False when another run
+	 * is recovering.
+	 */
+	const releaseAbandoned = (staleToken) => {
+		try {
+			fs.mkdirSync(RECOVERY_DIR);
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+			try {
+				if (Date.now() - fs.statSync(RECOVERY_DIR).mtimeMs > RECOVERY_GRACE_MS) {
+					fs.rmSync(RECOVERY_DIR, { recursive: true, force: true });
+					return true;
+				}
+			} catch {}
+			return false;
+		}
+		try {
+			const owner = ownerOf(LOCK_DIR);
+			if (fs.existsSync(LOCK_DIR) && (owner ?? {}).token === staleToken && !alive(owner?.pid) && !alive(stepOf())) {
+				fs.rmSync(LOCK_DIR, { recursive: true, force: true });
+			}
+		} finally {
+			fs.rmSync(RECOVERY_DIR, { recursive: true, force: true });
+		}
+		return true;
+	};
 	const deadline = Date.now() + LOCK_WAIT_MS;
 	let waiting = false;
 	for (;;) {
@@ -423,22 +473,8 @@ async function withLock(fn) {
 		if (!fs.existsSync(LOCK_DIR)) continue; // released meanwhile
 		// A lock is renamed into place whole, so one without a readable owner is broken: abandoned.
 		const owner = ownerOf(LOCK_DIR) ?? {};
-		let step;
-		try {
-			step = Number(fs.readFileSync(path.join(LOCK_DIR, "step"), "utf8"));
-		} catch {}
-		if (!alive(owner.pid) && !alive(step)) {
-			// Take over only the lock found abandoned: move it aside, and put back one taken since.
-			const aside = `${LOCK_DIR}.stale-${token}`;
-			try {
-				fs.renameSync(LOCK_DIR, aside);
-			} catch {
-				continue;
-			}
-			if (ownerOf(aside)?.token === owner.token) fs.rmSync(aside, { recursive: true, force: true });
-			else fs.renameSync(aside, LOCK_DIR);
-			continue;
-		}
+		// Abandoned: try again at once if this run did the recovery; otherwise wait like any waiter.
+		if (!alive(owner.pid) && !alive(stepOf()) && releaseAbandoned(owner.token)) continue;
 		if (Date.now() > deadline) throw new Busy(`another pi-sandbox update (pid ${owner.pid}) is still running; try again in a few minutes`);
 		if (!waiting) say(`Waiting for another pi-sandbox update (pid ${owner.pid}) to finish...`);
 		waiting = true;

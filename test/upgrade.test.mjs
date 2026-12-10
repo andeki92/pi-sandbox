@@ -22,7 +22,7 @@ const URL_ = "https://github.com/acme/pi-sandbox";
 const FAKE_STEP = `#!/bin/sh
 if [ "$1" = image-present ]; then [ -n "\${IMAGE_MISSING:-}" ] && exit 1; exit 0; fi
 printf '%s\\n' "$1" >> "$STEP_LOG"
-[ "$1" = check ] && [ -n "\${CONFIG_LOG:-}" ] && printf '%s\\n%s\\n%s' "\${PI_SANDBOX_CONFIG:-}" "\${PI_SANDBOX_CONFIG_DIR:-}" "\${PI_CODING_AGENT_DIR:-}" > "$CONFIG_LOG"
+[ -n "\${PATHS_LOG:-}" ] && printf '%s %s %s %s %s %s\\n' "$1" "\${PI_CODING_AGENT_DIR:-}" "\${PI_SANDBOX_CONFIG:-}" "\${PI_SANDBOX_CONFIG_DIR:-}" "\${PI_SANDBOX_QEMU_PATH:-}" "\${GONDOLIN_KRUN_RUNNER:-}" >> "$PATHS_LOG"
 if [ "$1" = "\${BREAK_JOURNAL_AT:-}" ]; then rm -f "$JOURNAL"; mkdir "$JOURNAL"; echo "$1 broke" >&2; exit 1; fi
 [ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
 [ "$1" = "\${FAIL_STEP:-}" ] && { echo "$1 broke" >&2; exit 1; }
@@ -577,15 +577,24 @@ test("a relative PI_SANDBOX_STATE_DIR still records each step's pid in the lock"
 		assert.ok(fs.existsSync(path.join(t.tmp, "state")));
 	}));
 
-test("the update's preflight reads relative config and agent paths from the launch directory, as a session does", () =>
+test("every step gets relative paths resolved from the launch directory, as a session would", () =>
 	withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
-		const logged = path.join(t.tmp, "config.log");
-		const relative = { PI_SANDBOX_CONFIG: "cfg/sandbox.toml", PI_SANDBOX_CONFIG_DIR: "config", PI_CODING_AGENT_DIR: "agent", CONFIG_LOG: logged };
+		const logged = path.join(t.tmp, "paths.log");
+		const relative = {
+			PI_CODING_AGENT_DIR: "agent",
+			PI_SANDBOX_CONFIG: "cfg/sandbox.toml",
+			PI_SANDBOX_CONFIG_DIR: "config",
+			PI_SANDBOX_QEMU_PATH: "bin/qemu",
+			GONDOLIN_KRUN_RUNNER: "bin/krun",
+			PATHS_LOG: logged,
+		};
 		const r = t.upgrade([], relative, { cwd: t.tmp });
 		assert.equal(r.code, 0, r.out);
-		assert.deepEqual(fs.readFileSync(logged, "utf8").split("\n"), [path.join(t.tmp, "cfg", "sandbox.toml"), path.join(t.tmp, "config"), t.agent]);
+		const expected = [t.agent, path.join(t.tmp, "cfg", "sandbox.toml"), path.join(t.tmp, "config"), path.join(t.tmp, "bin", "qemu"), path.join(t.tmp, "bin", "krun")].join(" ");
+		// The launcher refresh (run from the checkout) and the check (run from a temporary directory) alike.
+		assert.deepEqual(fs.readFileSync(logged, "utf8").trim().split("\n"), ["dependencies", "launcher", "check"].map((step) => `${step} ${expected}`));
 	}));
 
 test("a launch that waits out the lock and still finds it held exits 5", () =>
@@ -594,6 +603,24 @@ test("a launch that waits out the lock and still finds it held exits 5", () =>
 		const r = t.upgrade(["--if-due"], { PI_SANDBOX_UPGRADE_LOCK_WAIT_MS: "1500" });
 		assert.equal(r.code, 5, r.out);
 		assert.match(r.out, /another pi-sandbox update \(pid \d+\) is still running; try again in a few minutes/);
+	}));
+
+test("an abandoned lock is removed only under the recovery lock, and a recovery lock left by a crash expires", () =>
+	withInstall((t) => {
+		t.holdLock(deadPid());
+		// Another recovery under way (fresh): this run leaves the abandoned lock to it, and waits.
+		const recovery = path.join(t.state, "upgrade.lock.recovery");
+		fs.mkdirSync(recovery);
+		const busy = t.upgrade(["--if-due"], { PI_SANDBOX_UPGRADE_LOCK_WAIT_MS: "1500" });
+		assert.equal(busy.code, 5, busy.out);
+		assert.ok(fs.existsSync(t.lockDir));
+		// The recoverer died long ago: its recovery lock expires, and the abandoned lock goes.
+		const old = new Date(Date.now() - 60_000);
+		fs.utimesSync(recovery, old, old);
+		const r = t.upgrade(["--if-due"]);
+		assert.equal(r.code, 0, r.out);
+		assert.equal(fs.existsSync(t.lockDir), false);
+		assert.equal(fs.existsSync(recovery), false);
 	}));
 
 test("two launches finding the same abandoned lock: one takes it over, the other waits", () =>
