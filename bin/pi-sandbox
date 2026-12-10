@@ -21,6 +21,8 @@ Commands:
                                 sandboxed launcher, build the guest image (idempotent)
   update [--version X.Y.Z]      Install the latest (or given) Pi release; Pi's
                                 `pi update` calls this through selfUpdateCommand
+  upgrade [--check]             Install the latest pi-sandbox release (the `pi`
+                                launcher does this hourly; --check only reports)
   build-image [--force]         Build the pi-sandbox:latest guest image
   check                         Run the launch preflight for the current directory
   verify                        End-to-end isolation checks (boots a real VM)
@@ -36,6 +38,7 @@ cmd="${1:-}"
 case "$cmd" in
   bootstrap)    exec "$LIBEXEC/bootstrap.sh" "$@" ;;
   update)       exec "$LIBEXEC/self-update.sh" "$@" ;;
+  upgrade)      exec node "$LIBEXEC/upgrade.mjs" "$@" ;;
   build-image)  exec "$LIBEXEC/build-image.sh" "$@" ;;
   check)        exec node "$PI_SANDBOX_ROOT/extensions/sandbox/preflight.mjs" "$@" ;;
   verify)       exec "$LIBEXEC/verify.sh" "$@" ;;

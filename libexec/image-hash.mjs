@@ -1,0 +1,63 @@
+#!/usr/bin/env node
+// The guest image's recipe hash: sha256 over every file under image/ (path and
+// content, in sorted order). `pi-sandbox upgrade` rebuilds the image only when
+// the hash a new release gives differs from the one recorded for the image built.
+//
+//   image-hash.mjs [root]            print the hash of <root>/image (default: this package)
+//   image-hash.mjs --record [root]   record it as the hash of the pi-sandbox:latest image
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Where pi-sandbox keeps machine state: the image hash, the upgrade check. */
+export function stateDir(env = process.env) {
+	if (env.PI_SANDBOX_STATE_DIR) return env.PI_SANDBOX_STATE_DIR;
+	return path.join(env.XDG_STATE_HOME || path.join(env.HOME || os.homedir(), ".local", "state"), "pi-sandbox");
+}
+
+export function imageRecipeHash(root = PACKAGE_ROOT) {
+	const dir = path.join(root, "image");
+	const files = [];
+	const walk = (rel) => {
+		for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+			const child = rel ? `${rel}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) walk(child);
+			else files.push(child);
+		}
+	};
+	walk("");
+	const hash = crypto.createHash("sha256");
+	for (const file of files.sort()) {
+		const content = fs.readFileSync(path.join(dir, file));
+		hash.update(`${file}\0${content.length}\0`).update(content);
+	}
+	return hash.digest("hex");
+}
+
+const recordFile = (env) => path.join(stateDir(env), "image-recipe.sha256");
+
+export function recordedImageHash(env = process.env) {
+	try {
+		return fs.readFileSync(recordFile(env), "utf8").trim() || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function recordImageHash(hash, env = process.env) {
+	fs.mkdirSync(stateDir(env), { recursive: true });
+	fs.writeFileSync(recordFile(env), `${hash}\n`);
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	const args = process.argv.slice(2);
+	const record = args[0] === "--record";
+	const root = (record ? args[1] : args[0]) ?? PACKAGE_ROOT;
+	const hash = imageRecipeHash(root);
+	if (record) recordImageHash(hash);
+	else process.stdout.write(`${hash}\n`);
+}

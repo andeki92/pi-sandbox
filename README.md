@@ -53,12 +53,24 @@ pi-sandbox verify
 
 From a clone anywhere else (for development), `bin/pi-sandbox bootstrap` registers that checkout by path instead.
 
+### Updates
+
+Installed this way, pi-sandbox keeps itself on its latest release. Before a session starts, the `pi` launcher asks GitHub for the latest release, at most once an hour. If it's newer than the installed version, the launcher installs it, then starts the session:
+
+- **Which release:** GitHub's latest, never a draft or a prerelease. Its tag must be annotated, on `main`, and name the version `package.json` gives at that tag. Anything else is refused and the installed version stays.
+- **What happens:** the checkout moves to the tag, and Pi's settings point at it. Then the dependencies are installed, the launcher is refreshed, and the preflight runs. The guest image is rebuilt only when the release changed `image/`, which takes a few minutes. A custom `PI_SANDBOX_IMAGE` is never rebuilt.
+- **When something fails:** a failed step puts the previous version back. Without network, the session starts on the installed version with a warning, and the check is tried again after ten minutes.
+- **Doing it by hand:** `pi-sandbox upgrade` updates now. `pi-sandbox upgrade --check` only reports. `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off.
+
+A development checkout is never upgraded.
+
 ## Commands
 
 | Command | |
 |---|---|
 | `pi-sandbox bootstrap [--packages FILE]` | Set everything up (re-run after moving or updating the package) |
 | `pi-sandbox update [--version X.Y.Z]` | Install the latest (or a given) Pi; `pi update` calls this |
+| `pi-sandbox upgrade [--check]` | Install the latest pi-sandbox release now (the launcher does this hourly); `--check` only reports |
 | `pi-sandbox build-image [--force]` | Build the guest image |
 | `pi-sandbox check` | Run the launch preflight in the current directory |
 | `pi-sandbox verify` | End-to-end checks against a real VM, about 50 of them, with decoy credentials |
