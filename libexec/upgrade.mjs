@@ -33,8 +33,7 @@
 // started): the install needs repair, and the next run tries the restore again;
 // 5 another update still held the lock after the wait: no session should start yet.
 //
-// Environment: PI_SANDBOX_ROOT (the package), PI_CODING_AGENT_DIR,
-// PI_SANDBOX_STATE_DIR, PI_SANDBOX_IMAGE and the sandbox config (which image `pi`
+// Environment: PI_SANDBOX_ROOT (the package), PI_CODING_AGENT_DIR, PI_SANDBOX_IMAGE and the sandbox config (which image `pi`
 // boots), and test seams: PI_SANDBOX_RELEASES_URL (an http(s) or file: URL of the
 // latest release), PI_SANDBOX_UPGRADE_STEP (a program run in place of each step, and
 // asked "image-present"), and PI_SANDBOX_UPGRADE_LOCK_WAIT_MS.
@@ -53,8 +52,9 @@ const env = process.env;
 const ROOT = fs.realpathSync(env.PI_SANDBOX_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 // Absolute, like every path a step is handed: steps run from other directories.
 const AGENT_DIR = path.resolve(env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"));
-// Absolute: steps run in other directories and write their pid into the lock.
-const STATE_DIR = path.resolve(stateDir(env));
+// From the checkout's own path, so every entrypoint of this install shares it; absolute,
+// since steps run in other directories and write their pid into the lock.
+const STATE_DIR = path.resolve(stateDir(ROOT, env));
 // One journal per checkout: two installs under one account never act on each other's.
 const STATE_FILE = path.join(STATE_DIR, `upgrade-${crypto.createHash("sha256").update(ROOT).digest("hex").slice(0, 16)}.json`);
 // One lock for every install: they share the guest image store.
@@ -85,7 +85,7 @@ const say = (msg) => process.stderr.write(`[pi-sandbox] ${msg}\n`);
  * directory. A relative one would otherwise name another file, or another install.
  */
 const STEP_ENV = (() => {
-	const resolved = { ...env, PI_SANDBOX_ROOT: ROOT, PI_CODING_AGENT_DIR: AGENT_DIR, PI_SANDBOX_STATE_DIR: STATE_DIR };
+	const resolved = { ...env, PI_SANDBOX_ROOT: ROOT, PI_CODING_AGENT_DIR: AGENT_DIR };
 	// Every path variable the steps read (self-update.sh, build-image.sh, the preflight, image-hash.mjs).
 	const paths = ["PI_BIN_DIR", "PI_SANDBOX_CONFIG", "PI_SANDBOX_CONFIG_DIR", "PI_SANDBOX_QEMU_PATH", "GONDOLIN_KRUN_RUNNER", "PI_SANDBOX_KVM_DEVICE"];
 	for (const key of [...paths, "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME", "TMPDIR"]) {
@@ -293,10 +293,10 @@ function managedImagePresent() {
 function reconcileImage() {
 	if (!managedImage()) return false;
 	const hash = imageRecipeHash(ROOT);
-	if (hash === recordedImageHash(env) && managedImagePresent()) return false;
+	if (hash === recordedImageHash(ROOT, env) && managedImagePresent()) return false;
 	say(`The guest image recipe changed: rebuilding ${DEFAULT_CUSTOM_IMAGE_TAG} (a few minutes)...`);
 	step("image", "bash", [path.join(ROOT, "libexec", "build-image.sh"), "--force"], { env: { PI_SANDBOX_IMAGE: DEFAULT_CUSTOM_IMAGE_TAG } });
-	recordImageHash(hash, env);
+	recordImageHash(hash, ROOT, env);
 	return true;
 }
 

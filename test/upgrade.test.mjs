@@ -463,7 +463,9 @@ test("a backup left after a finished update is not taken for the next update's",
 test("update state lives where no guest can write it, and a journal is only acted on once checked", async () => {
 	// The default state dir is under Pi's agent dir, which the sandbox refuses to mount.
 	const home = fs.realpathSync(os.tmpdir());
-	assert.throws(() => assertSafeWorkspaceDir(stateDir({ HOME: home }), home), /credential path/);
+	// For an installed checkout, and for a development one alike.
+	assert.throws(() => assertSafeWorkspaceDir(stateDir(path.join(home, ".pi", "agent", "git", "github.com", "acme", "pi-sandbox"), {}), home), /credential path/);
+	assert.throws(() => assertSafeWorkspaceDir(stateDir(path.join(home, "src", "pi-sandbox"), { HOME: home }), home), /credential path/);
 	await withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
@@ -565,16 +567,14 @@ test("a lock whose updater is gone and whose step is a zombie is taken over, not
 		}
 	}));
 
-test("a relative PI_SANDBOX_STATE_DIR still records each step's pid in the lock", () =>
+test("every entrypoint of one install shares its lock: the state dir comes from the checkout, not the environment", () =>
 	withInstall((t) => {
-		t.release("0.4.0");
-		t.latest("v0.4.0");
-		// Steps run from the checkout; the pid file must be found from there too.
-		const r = t.upgrade([], { PI_SANDBOX_STATE_DIR: "state" }, { cwd: t.tmp });
-		assert.equal(r.code, 0, r.out);
-		assert.doesNotMatch(r.out, /pid couldn't be recorded|No such file/);
-		assert.equal(t.head(), "v0.4.0");
-		assert.ok(fs.existsSync(path.join(t.tmp, "state")));
+		// The launcher's run holds the install's lock...
+		t.holdLock(process.pid);
+		// ...and a manual run with a state-dir override (no longer read) still waits on that same lock.
+		const r = t.upgrade(["--if-due"], { PI_SANDBOX_STATE_DIR: path.join(t.tmp, "elsewhere"), PI_SANDBOX_UPGRADE_LOCK_WAIT_MS: "1500" });
+		assert.equal(r.code, 5, r.out);
+		assert.equal(fs.existsSync(path.join(t.tmp, "elsewhere")), false);
 	}));
 
 test("every step gets relative paths resolved from the launch directory, as a session would", () =>

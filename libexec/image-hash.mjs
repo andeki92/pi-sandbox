@@ -4,7 +4,8 @@
 // the hash a new release gives differs from the one recorded for the image built.
 //
 //   image-hash.mjs [root]            print the hash of <root>/image (default: this package)
-//   image-hash.mjs --record [root]   record it as the hash of the pi-sandbox:latest image
+//   image-hash.mjs --record [root]   record it as the hash of the pi-sandbox:latest image,
+//                                    in the state of the install at <root>
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,12 +15,22 @@ import { fileURLToPath } from "node:url";
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 /**
- * Where pi-sandbox keeps its update state: the image recipe and the upgrade journal.
- * Under Pi's agent dir, which the sandbox refuses to mount, so nothing in a guest
- * can write what decides how the host is updated.
+ * Where the install at `root` keeps its update state (the image recipe, the upgrade
+ * journal and lock): <agent dir>/pi-sandbox, under Pi's agent dir, which the sandbox
+ * refuses to mount, so nothing in a guest can write what decides how the host is updated.
+ *
+ * The agent dir is the one the checkout is installed in (<agent dir>/git/<host>/<owner>/<repo>),
+ * read from the checkout's own path, never from the environment: every entrypoint of one
+ * install (the launcher, a manual upgrade, build-image) shares one lock and one journal.
+ * A checkout outside an agent dir (development) uses PI_CODING_AGENT_DIR or ~/.pi/agent.
  */
-export function stateDir(env = process.env) {
-	if (env.PI_SANDBOX_STATE_DIR) return env.PI_SANDBOX_STATE_DIR;
+export function stateDir(root = PACKAGE_ROOT, env = process.env) {
+	let real = path.resolve(root);
+	try {
+		real = fs.realpathSync(real);
+	} catch {}
+	const gitDir = path.dirname(path.dirname(path.dirname(real)));
+	if (path.basename(gitDir) === "git") return path.join(path.dirname(gitDir), "pi-sandbox");
 	return path.join(env.PI_CODING_AGENT_DIR || path.join(env.HOME || os.homedir(), ".pi", "agent"), "pi-sandbox");
 }
 
@@ -42,19 +53,19 @@ export function imageRecipeHash(root = PACKAGE_ROOT) {
 	return hash.digest("hex");
 }
 
-const recordFile = (env) => path.join(stateDir(env), "image-recipe.sha256");
+const recordFile = (root, env) => path.join(stateDir(root, env), "image-recipe.sha256");
 
-export function recordedImageHash(env = process.env) {
+export function recordedImageHash(root = PACKAGE_ROOT, env = process.env) {
 	try {
-		return fs.readFileSync(recordFile(env), "utf8").trim() || undefined;
+		return fs.readFileSync(recordFile(root, env), "utf8").trim() || undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-export function recordImageHash(hash, env = process.env) {
-	fs.mkdirSync(stateDir(env), { recursive: true });
-	fs.writeFileSync(recordFile(env), `${hash}\n`);
+export function recordImageHash(hash, root = PACKAGE_ROOT, env = process.env) {
+	fs.mkdirSync(stateDir(root, env), { recursive: true });
+	fs.writeFileSync(recordFile(root, env), `${hash}\n`);
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -62,6 +73,6 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
 	const record = args[0] === "--record";
 	const root = (record ? args[1] : args[0]) ?? PACKAGE_ROOT;
 	const hash = imageRecipeHash(root);
-	if (record) recordImageHash(hash);
+	if (record) recordImageHash(hash, root);
 	else process.stdout.write(`${hash}\n`);
 }
