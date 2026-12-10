@@ -8,14 +8,18 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { assertSafeWorkspaceDir } from "../extensions/sandbox/mounts.ts";
+import { stateDir } from "../libexec/image-hash.mjs";
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "libexec", "upgrade.mjs");
 const URL_ = "https://github.com/acme/pi-sandbox";
 
-// Logs each step. FAIL_STEP fails that step every time, FAIL_ONCE_STEP the first
-// time only, and KILL_AT_STEP kills the updater there, once, as a crash would.
+// Logs each step. FAIL_STEP fails that step every time, FAIL_ONCE_STEP the first time
+// only, KILL_AT_STEP kills the updater there once (as a crash would), and SLEEP_STEP
+// makes that step take a second.
 const FAKE_STEP = `#!/bin/sh
 printf '%s\\n' "$1" >> "$STEP_LOG"
+[ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
 [ "$1" = "\${FAIL_STEP:-}" ] && { echo "$1 broke" >&2; exit 1; }
 if [ "$1" = "\${FAIL_ONCE_STEP:-}" ] && [ ! -e "$STEP_LOG.failed" ]; then touch "$STEP_LOG.failed"; echo "$1 broke" >&2; exit 1; fi
 if [ "$1" = "\${KILL_AT_STEP:-}" ] && [ ! -e "$STEP_LOG.killed" ]; then touch "$STEP_LOG.killed"; kill -9 $PPID; fi
@@ -27,8 +31,10 @@ function sh(cwd, cmd, args) {
 	if (r.status !== 0) throw new Error(`${cmd} ${args.join(" ")}: ${r.stderr}`);
 	return r.stdout.trim();
 }
+/** A pid no process has any more. */
+const deadPid = () => spawnSync("true").pid;
 
-function setup() {
+function setup({ imageRecorded = true } = {}) {
 	const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "upgrade-test-")));
 	const remote = path.join(tmp, "remote.git");
 	const work = path.join(tmp, "work");
@@ -59,11 +65,14 @@ function setup() {
 	sh(root, "git", ["config", `url.${remote}.insteadOf`, URL_]);
 	sh(root, "git", ["-c", "advice.detachedHead=false", "checkout", "-q", "v0.3.0"]);
 	const settingsFile = path.join(agent, "settings.json");
-	fs.writeFileSync(settingsFile, JSON.stringify({ theme: "dark", packages: [`git:github.com/acme/pi-sandbox@v0.3.0`, { source: "npm:other@1.0.0" }] }));
+	const settingsAs = (packages) => fs.writeFileSync(settingsFile, JSON.stringify({ theme: "dark", packages }));
+	settingsAs(["git:github.com/acme/pi-sandbox@v0.3.0", { source: "npm:other@1.0.0" }]);
 	fs.mkdirSync(path.join(agent, "install"), { recursive: true });
 	fs.writeFileSync(path.join(agent, "install", "current-version"), "1.8.0\n");
+	const config = path.join(tmp, "config");
+	fs.mkdirSync(config);
 
-	const state = path.join(tmp, "state");
+	const state = path.join(agent, "pi-sandbox");
 	const latestFile = path.join(tmp, "latest.json");
 	const latest = (tag, extra = {}) => fs.writeFileSync(latestFile, JSON.stringify({ tag_name: tag, draft: false, prerelease: false, ...extra }));
 	latest("v0.3.0");
@@ -73,12 +82,12 @@ function setup() {
 
 	const environmentFor = (extraEnv) => {
 		const inherited = { ...process.env };
-		delete inherited.PI_SANDBOX_IMAGE;
+		for (const k of ["PI_SANDBOX_IMAGE", "PI_SANDBOX_CONFIG", "PI_SANDBOX_STATE_DIR", "PI_SANDBOX_AUTO_UPGRADE"]) delete inherited[k];
 		return {
 			...inherited,
 			PI_SANDBOX_ROOT: root,
 			PI_CODING_AGENT_DIR: agent,
-			PI_SANDBOX_STATE_DIR: state,
+			PI_SANDBOX_CONFIG_DIR: config,
 			PI_SANDBOX_RELEASES_URL: pathToFileURL(latestFile).href,
 			PI_SANDBOX_UPGRADE_STEP: stepFile,
 			STEP_LOG: stepLog,
@@ -93,24 +102,42 @@ function setup() {
 	const upgradeLater = (args = [], extraEnv = {}) => {
 		const child = spawn("node", [SCRIPT, ...args], { env: environmentFor(extraEnv) });
 		let out = "";
-		child.stdout.on("data", (d) => (out += d));
-		child.stderr.on("data", (d) => (out += d));
+		const seen = [];
+		const onOutput = (d) => {
+			out += d;
+			for (const w of [...seen]) if (out.includes(w.text)) (seen.splice(seen.indexOf(w), 1), w.resolve());
+		};
+		child.stdout.on("data", onOutput);
+		child.stderr.on("data", onOutput);
 		const done = new Promise((resolve) => child.on("close", (code) => resolve({ code, out })));
-		return { child, done };
+		// Resolves once the run has printed `text`: a readiness signal, not a guess at timing.
+		const printed = (text) =>
+			new Promise((resolve, reject) => {
+				if (out.includes(text)) return resolve();
+				const timer = setTimeout(() => reject(new Error(`never printed ${JSON.stringify(text)}: ${out}`)), 20_000);
+				seen.push({ text, resolve: () => (clearTimeout(timer), resolve()) });
+			});
+		return { child, done, printed };
 	};
+
 	const steps = () => (fs.existsSync(stepLog) ? fs.readFileSync(stepLog, "utf8").trim().split("\n").filter(Boolean) : []);
 	const head = () => sh(root, "git", ["describe", "--tags", "--exact-match"]);
 	const settings = () => JSON.parse(fs.readFileSync(settingsFile, "utf8"));
 	const version = () => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
-	const recordedHash = () => (fs.existsSync(path.join(state, "image-recipe.sha256")) ? fs.readFileSync(path.join(state, "image-recipe.sha256"), "utf8").trim() : undefined);
+	const recipeFile = path.join(state, "image-recipe.sha256");
+	const recordedHash = () => (fs.existsSync(recipeFile) ? fs.readFileSync(recipeFile, "utf8").trim() : undefined);
 	const recordImage = () => {
 		fs.mkdirSync(state, { recursive: true });
 		const hash = sh(tmp, "node", [path.join(path.dirname(SCRIPT), "image-hash.mjs"), root]);
-		fs.writeFileSync(path.join(state, "image-recipe.sha256"), `${hash}\n`);
+		fs.writeFileSync(recipeFile, `${hash}\n`);
 		return hash;
 	};
-	const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
-	const settingsAs = (packages) => fs.writeFileSync(settingsFile, JSON.stringify({ theme: "dark", packages }));
+	if (imageRecorded) recordImage();
+	const journalFile = () => {
+		const name = fs.existsSync(state) && fs.readdirSync(state).find((f) => /^upgrade-[0-9a-f]+\.json$/.test(f));
+		return name ? path.join(state, name) : undefined;
+	};
+	const journal = () => JSON.parse(fs.readFileSync(journalFile(), "utf8"));
 	const modules = path.join(root, "node_modules");
 	const kept = path.join(root, ".node_modules.previous");
 	// Stands in for the installed dependencies: rollback must bring this file back.
@@ -118,13 +145,32 @@ function setup() {
 		fs.mkdirSync(modules, { recursive: true });
 		fs.writeFileSync(path.join(modules, "installed.txt"), "0.3.0");
 	};
-	const readState = () => JSON.parse(fs.readFileSync(path.join(state, "upgrade.json"), "utf8"));
-	return { tmp, work, root, agent, state, g, write, release, latest, upgrade, upgradeLater, steps, head, settings, settingsAs, version, recordedHash, recordImage, modules, kept, installedModules, readState, cleanup };
+	const lockDir = path.join(state, "upgrade.lock");
+	const holdLock = (pid, { step } = {}) => {
+		fs.mkdirSync(lockDir, { recursive: true });
+		fs.writeFileSync(path.join(lockDir, "owner"), JSON.stringify({ pid, token: `test-${pid}` }));
+		if (step) fs.writeFileSync(path.join(lockDir, "step"), String(step));
+	};
+	const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
+	return {
+		tmp, work, root, agent, state, config, g, write, release, latest, upgrade, upgradeLater, steps, head, settings, settingsAs,
+		version, recordedHash, recordImage, journal, journalFile, modules, kept, installedModules, lockDir, holdLock, cleanup,
+	};
 }
 
-test("--check reports a newer release and changes nothing", () => {
-	const t = setup();
+/** Run `fn` against a fresh install, cleaning up after. */
+async function withInstall(options, fn) {
+	if (typeof options === "function") [options, fn] = [{}, options];
+	const t = setup(options);
 	try {
+		await fn(t);
+	} finally {
+		t.cleanup();
+	}
+}
+
+test("--check reports an installable release, changes nothing, and leaves the launcher's throttle alone", () =>
+	withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		const r = t.upgrade(["--check"]);
@@ -132,15 +178,28 @@ test("--check reports a newer release and changes nothing", () => {
 		assert.match(r.out, /installed 0\.3\.0, latest 0\.4\.0: run pi-sandbox upgrade/);
 		assert.equal(t.head(), "v0.3.0");
 		assert.deepEqual(t.steps(), []);
-	} finally {
-		t.cleanup();
-	}
-});
+		// The launcher's hourly check right after still installs it.
+		assert.equal(t.upgrade(["--if-due"]).code, 0);
+		assert.equal(t.head(), "v0.4.0");
+	}));
 
-test("a newer release moves the checkout and Pi's settings, then installs, checks and keeps the image", () => {
-	const t = setup();
-	try {
-		t.recordImage();
+test("--check says a release would be refused, rather than offering it", () =>
+	withInstall((t) => {
+		t.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.4.0" })}\n`);
+		t.g("commit", "-qam", "0.4.0");
+		t.g("tag", "v0.4.0");
+		t.g("push", "-q", "origin", "main", "v0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade(["--check"]);
+		assert.equal(r.code, 3, r.out);
+		assert.match(r.out, /REFUSED: v0\.4\.0 is not an annotated tag/);
+		assert.doesNotMatch(r.out, /run pi-sandbox upgrade/);
+		assert.equal(t.head(), "v0.3.0");
+	}));
+
+test("a newer release moves the checkout and Pi's settings, then installs, checks and keeps the image", () =>
+	withInstall((t) => {
+		t.installedModules();
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		const r = t.upgrade();
@@ -150,178 +209,303 @@ test("a newer release moves the checkout and Pi's settings, then installs, check
 		assert.equal(t.version(), "0.4.0");
 		// Only our entry moves; other packages and settings stay as they were.
 		assert.deepEqual(t.settings(), { theme: "dark", packages: ["git:github.com/acme/pi-sandbox@v0.4.0", { source: "npm:other@1.0.0" }] });
-		// The image recipe didn't change, so no rebuild.
 		assert.deepEqual(t.steps(), ["dependencies", "launcher", "check"]);
-	} finally {
-		t.cleanup();
-	}
-});
+		assert.equal(fs.existsSync(t.kept), false);
+		assert.equal(t.journal().pending, null);
+		assert.equal(t.journal().installed, "0.4.0");
+	}));
 
-test("a release that changes image/ rebuilds the image and records its recipe", () => {
-	const t = setup();
-	try {
-		const before = t.recordImage();
+test("the managed image is rebuilt when its recipe changed or was never recorded; a custom one never", async () => {
+	await withInstall(async (t) => {
+		const before = t.recordedHash();
 		t.release("0.4.0", { image: '{"changed": true}\n' });
 		t.latest("v0.4.0");
-		const r = t.upgrade();
-		assert.equal(r.code, 0, r.out);
+		assert.equal(t.upgrade().code, 0);
 		assert.deepEqual(t.steps(), ["dependencies", "launcher", "check", "image"]);
 		assert.notEqual(t.recordedHash(), before);
-		// With no recipe recorded (an image built before this existed), it rebuilds once too.
-		const u = setup();
-		try {
-			u.release("0.4.0");
-			u.latest("v0.4.0");
-			assert.equal(u.upgrade().code, 0);
-			assert.deepEqual(u.steps(), ["dependencies", "launcher", "check", "image"]);
-			// A custom image is never rebuilt.
-			const v = setup();
-			try {
-				v.release("0.4.0");
-				v.latest("v0.4.0");
-				assert.equal(v.upgrade([], { PI_SANDBOX_IMAGE: "my-image:1" }).code, 0);
-				assert.deepEqual(v.steps(), ["dependencies", "launcher", "check"]);
-				// Naming the managed image, or nothing but spaces, isn't a custom image.
-				for (const named of ["pi-sandbox:latest", "  "]) {
-					const w = setup();
-					try {
-						w.release("0.4.0");
-						w.latest("v0.4.0");
-						assert.equal(w.upgrade([], { PI_SANDBOX_IMAGE: named }).code, 0);
-						assert.deepEqual(w.steps(), ["dependencies", "launcher", "check", "image"], JSON.stringify(named));
-					} finally {
-						w.cleanup();
-					}
-				}
-			} finally {
-				v.cleanup();
-			}
-		} finally {
-			u.cleanup();
-		}
-	} finally {
-		t.cleanup();
+	});
+	await withInstall({ imageRecorded: false }, async (t) => {
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		assert.equal(t.upgrade().code, 0);
+		assert.deepEqual(t.steps(), ["dependencies", "launcher", "check", "image"]);
+	});
+	// Which image `pi` boots follows the backend: PI_SANDBOX_IMAGE, then [vm].image, then pi-sandbox:latest.
+	const cases = [
+		{ name: "a custom PI_SANDBOX_IMAGE", env: { PI_SANDBOX_IMAGE: "my-image:1" }, rebuilt: false },
+		{ name: "a custom [vm].image", toml: '[vm]\nimage = "my-image:1"\n', rebuilt: false },
+		{ name: "PI_SANDBOX_IMAGE naming the managed image over a custom [vm].image", env: { PI_SANDBOX_IMAGE: "pi-sandbox:latest" }, toml: '[vm]\nimage = "my-image:1"\n', rebuilt: true },
+		{ name: "a blank PI_SANDBOX_IMAGE", env: { PI_SANDBOX_IMAGE: "  " }, rebuilt: true },
+	];
+	for (const c of cases) {
+		await withInstall({ imageRecorded: false }, async (t) => {
+			if (c.toml) fs.writeFileSync(path.join(t.config, "sandbox.toml"), c.toml);
+			t.release("0.4.0");
+			t.latest("v0.4.0");
+			assert.equal(t.upgrade([], c.env).code, 0, c.name);
+			assert.equal(t.steps().includes("image"), c.rebuilt, c.name);
+		});
 	}
 });
 
-test("a failed step puts the previous version back, with the dependencies it had", () => {
-	for (const failing of ["check", "image"]) {
-		const t = setup();
-		try {
+test("an install that is up to date still rebuilds an image that lags its recipe, and survives that failing", () =>
+	withInstall({ imageRecorded: false }, (t) => {
+		// As after a session on a custom image installed the release: the package is current, the image isn't.
+		const r = t.upgrade();
+		assert.equal(r.code, 0, r.out);
+		assert.deepEqual(t.steps(), ["image"]);
+		assert.ok(t.recordedHash());
+		// A failed rebuild leaves the image as it is and the install alone.
+		fs.rmSync(path.join(t.state, "image-recipe.sha256"));
+		const failed = t.upgrade([], { FAIL_STEP: "image" });
+		assert.equal(failed.code, 0, failed.out);
+		assert.match(failed.out, /WARN: image failed.*the guest image stays as it is/s);
+		assert.equal(t.head(), "v0.3.0");
+	}));
+
+test("a failed step puts the previous version back, with the dependencies it had", async () => {
+	for (const failing of ["dependencies", "check", "image"]) {
+		await withInstall({ imageRecorded: false }, (t) => {
 			t.installedModules();
-			t.release("0.4.0", { image: '{"changed": true}\n' });
+			t.release("0.4.0");
 			t.latest("v0.4.0");
 			const r = t.upgrade([], { FAIL_ONCE_STEP: failing });
-			assert.equal(r.code, 1, r.out);
+			assert.equal(r.code, 1, `${failing}: ${r.out}`);
 			assert.match(r.out, new RegExp(`${failing} failed`));
 			assert.doesNotMatch(r.out, /failed too/);
 			assert.equal(t.head(), "v0.3.0", failing);
 			assert.equal(t.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.3.0", failing);
-			// The kept dependencies come back without another npm install; launcher and check run again.
+			// The kept dependencies come back without a second npm install.
 			assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0", failing);
 			assert.equal(fs.existsSync(t.kept), false, failing);
-			assert.deepEqual(t.steps().slice(-2), ["launcher", "check"], failing);
 			assert.equal(t.steps().filter((s) => s === "dependencies").length, 1, failing);
-			assert.equal(t.readState().pending, null, failing);
-		} finally {
-			t.cleanup();
-		}
+			assert.deepEqual(t.steps().slice(-2), ["launcher", "check"], failing);
+			assert.equal(t.journal().pending, null, failing);
+		});
 	}
 });
 
-test("a rollback that fails too says so, and leaves the update pending for the next run", () => {
-	const t = setup();
-	try {
+test("a rollback that fails too exits 4, and the next run carries on restoring, not updating", () =>
+	withInstall((t) => {
+		t.installedModules();
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		const r = t.upgrade([], { FAIL_STEP: "check" });
-		assert.equal(r.code, 1, r.out);
+		assert.equal(r.code, 4, r.out);
 		assert.match(r.out, /restoring 0\.3\.0 failed too/);
-		assert.equal(t.readState().pending.version, "0.4.0");
-	} finally {
-		t.cleanup();
-	}
-});
+		assert.match(r.out, /The next launch tries restoring it again/);
+		assert.equal(t.journal().pending.phase, "rollback");
+		// Fixed meanwhile: the next launch, inside the hour, finishes the restore.
+		const again = t.upgrade(["--if-due"]);
+		assert.equal(again.code, 1, again.out);
+		assert.match(again.out, /Finishing restoring pi-sandbox 0\.3\.0/);
+		assert.equal(t.head(), "v0.3.0");
+		assert.equal(t.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.3.0");
+		assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0");
+		assert.equal(t.journal().pending, null);
+	}));
 
-test("rollback restores an unpinned package source exactly", () => {
-	const t = setup();
-	try {
+test("rollback restores an unpinned package source exactly; two entries for the package are refused up front", async () => {
+	await withInstall((t) => {
 		t.settingsAs(["git:github.com/acme/pi-sandbox", { source: "npm:other@1.0.0" }]);
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		assert.equal(t.upgrade([], { FAIL_ONCE_STEP: "check" }).code, 1);
 		assert.deepEqual(t.settings().packages, ["git:github.com/acme/pi-sandbox", { source: "npm:other@1.0.0" }]);
-	} finally {
-		t.cleanup();
-	}
+	});
+	await withInstall((t) => {
+		t.settingsAs(["git:github.com/acme/pi-sandbox@v0.3.0", "git:github.com/acme/pi-sandbox@v0.2.0"]);
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade();
+		assert.equal(r.code, 3, r.out);
+		assert.match(r.out, /load git:github\.com\/acme\/pi-sandbox 2 times/);
+		assert.equal(t.head(), "v0.3.0");
+		assert.deepEqual(t.steps(), []);
+	});
 });
 
-test("an update cut short is finished by the next run, or rolled back if it can't be", () => {
-	const finished = setup();
-	try {
-		finished.installedModules();
-		finished.release("0.4.0");
-		finished.latest("v0.4.0");
-		const crashed = finished.upgrade([], { KILL_AT_STEP: "launcher" });
-		assert.notEqual(crashed.code, 0);
-		// Mid-update: the checkout moved, the old dependencies are kept aside, the update is pending.
-		assert.equal(finished.head(), "v0.4.0");
-		assert.equal(fs.existsSync(finished.kept), true);
-		assert.equal(finished.readState().pending.version, "0.4.0");
-		// The next launch finishes it, even within the hour.
-		const r = finished.upgrade(["--if-due"]);
-		assert.equal(r.code, 0, r.out);
-		assert.match(r.out, /Finishing the interrupted update to 0\.4\.0/);
-		assert.equal(finished.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.4.0");
-		assert.equal(fs.existsSync(finished.kept), false);
-		assert.equal(finished.readState().pending, null);
-	} finally {
-		finished.cleanup();
-	}
-	const rolledBack = setup();
-	try {
-		rolledBack.installedModules();
-		rolledBack.release("0.4.0");
-		rolledBack.latest("v0.4.0");
-		rolledBack.upgrade([], { KILL_AT_STEP: "launcher" });
-		const r = rolledBack.upgrade(["--if-due"], { FAIL_ONCE_STEP: "check" });
-		assert.equal(r.code, 1, r.out);
-		assert.equal(rolledBack.head(), "v0.3.0");
-		assert.equal(rolledBack.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.3.0");
-		assert.equal(fs.readFileSync(path.join(rolledBack.modules, "installed.txt"), "utf8"), "0.3.0");
-		assert.equal(rolledBack.readState().pending, null);
-	} finally {
-		rolledBack.cleanup();
-	}
-});
+test("an install whose Pi version marker is missing is refused before anything moves", () =>
+	withInstall((t) => {
+		fs.rmSync(path.join(t.agent, "install", "current-version"));
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade();
+		assert.equal(r.code, 3, r.out);
+		assert.match(r.out, /Repair it with: pi-sandbox update/);
+		assert.equal(t.head(), "v0.3.0");
+		assert.deepEqual(t.steps(), []);
+	}));
 
-test("a launch waits for an update in progress, and a lock left half-made long ago is taken over", async () => {
-	const t = setup();
-	try {
-		// Another updater holds the lock (this test's own, live pid), and a check was made just now.
-		fs.mkdirSync(path.join(t.state, "upgrade.lock"), { recursive: true });
-		fs.writeFileSync(path.join(t.state, "upgrade.lock", "pid"), String(process.pid));
-		fs.writeFileSync(path.join(t.state, "upgrade.json"), JSON.stringify({ checkedAt: new Date().toISOString() }));
-		const { child, done } = t.upgradeLater(["--if-due"]);
-		await new Promise((r) => setTimeout(r, 1500));
-		assert.equal(child.exitCode, null, "the launch returned while another update held the lock");
-		fs.rmSync(path.join(t.state, "upgrade.lock"), { recursive: true });
-		assert.equal((await done).code, 0);
-		// A lock directory with no pid is being made: waited for, unless it is old.
-		fs.mkdirSync(path.join(t.state, "upgrade.lock"));
-		const old = new Date(Date.now() - 60_000);
-		fs.utimesSync(path.join(t.state, "upgrade.lock"), old, old);
+test("an update cut short is finished by the next run, or rolled back if it can't be", async () => {
+	await withInstall((t) => {
+		t.installedModules();
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		assert.notEqual(t.upgrade([], { KILL_AT_STEP: "launcher" }).code, 0);
+		// Mid-update: the checkout moved, the old dependencies are kept aside, the update is journalled.
+		assert.equal(t.head(), "v0.4.0");
+		assert.equal(fs.existsSync(t.kept), true);
+		assert.equal(t.journal().pending.phase, "forward");
+		// --check reports it rather than taking the half-moved checkout for the installed version.
+		assert.match(t.upgrade(["--check"]).out, /the update to 0\.4\.0 was cut short/);
+		// So are staging dirs a killed run left behind.
+		fs.mkdirSync(path.join(t.state, `upgrade.lock.new-${deadPid()}-x`));
 		const r = t.upgrade(["--if-due"]);
 		assert.equal(r.code, 0, r.out);
-		assert.equal(fs.existsSync(path.join(t.state, "upgrade.lock")), false);
-	} finally {
-		t.cleanup();
-	}
+		assert.match(r.out, /Updated pi-sandbox to 0\.4\.0/);
+		assert.equal(t.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.4.0");
+		assert.equal(fs.existsSync(t.kept), false);
+		assert.equal(t.journal().pending, null);
+		assert.deepEqual(fs.readdirSync(t.state).filter((f) => f.startsWith("upgrade.lock")), []);
+	});
+	await withInstall((t) => {
+		t.installedModules();
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		t.upgrade([], { KILL_AT_STEP: "launcher" });
+		const r = t.upgrade(["--if-due"], { FAIL_ONCE_STEP: "check" });
+		assert.equal(r.code, 1, r.out);
+		assert.equal(t.head(), "v0.3.0");
+		assert.equal(t.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.3.0");
+		assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0");
+		assert.equal(t.journal().pending, null);
+	});
 });
 
-test("a release that can't be fetched counts as a failed check, not a refusal", () => {
-	const t = setup();
-	try {
+test("a backup left after a finished update is not taken for the next update's", () =>
+	withInstall((t) => {
+		t.installedModules();
+		// Left by an update that recorded itself installed and was cut short before deleting it.
+		fs.mkdirSync(t.kept);
+		fs.writeFileSync(path.join(t.kept, "installed.txt"), "0.2.0");
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		assert.equal(t.upgrade([], { FAIL_ONCE_STEP: "check" }).code, 1);
+		assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0");
+	}));
+
+test("update state lives where no guest can write it, and a journal is only acted on once checked", async () => {
+	// The default state dir is under Pi's agent dir, which the sandbox refuses to mount.
+	const home = fs.realpathSync(os.tmpdir());
+	assert.throws(() => assertSafeWorkspaceDir(stateDir({ HOME: home }), home), /credential path/);
+	await withInstall((t) => {
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		t.upgrade([], { KILL_AT_STEP: "launcher" });
+		// A journal tampered to move the checkout to a commit no release names is refused.
+		const tampered = t.journal();
+		const stray = sh(t.work, "git", ["rev-parse", "HEAD~1"]);
+		tampered.pending.target.commit = stray;
+		fs.writeFileSync(t.journalFile(), JSON.stringify(tampered));
+		const r = t.upgrade(["--if-due"]);
+		assert.equal(r.code, 3, r.out);
+		assert.match(r.out, /names [0-9a-f]+, not the commit of v0\.4\.0/);
+		assert.equal(t.head(), "v0.4.0");
+		// A journal written for another checkout isn't this one's.
+		tampered.root = path.join(t.tmp, "elsewhere");
+		fs.writeFileSync(t.journalFile(), JSON.stringify(tampered));
+		const other = t.upgrade(["--if-due"]);
+		assert.doesNotMatch(other.out, /names|Finishing|REFUSED/);
+	});
+});
+
+test("bootstrap's --clear-journal forgets an interrupted update and its backup", () =>
+	withInstall((t) => {
+		t.installedModules();
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		t.upgrade([], { KILL_AT_STEP: "launcher" });
+		assert.equal(t.upgrade(["--clear-journal"]).code, 0);
+		assert.equal(t.journal().pending, null);
+		assert.equal(fs.existsSync(t.kept), false);
+	}));
+
+test("a launch waits for an update in progress, even one whose updater died mid-step", async () => {
+	await withInstall(async (t) => {
+		t.holdLock(process.pid);
+		const { child, done, printed } = t.upgradeLater(["--if-due"]);
+		await printed("Waiting for another pi-sandbox update");
+		assert.equal(child.exitCode, null);
+		fs.rmSync(t.lockDir, { recursive: true });
+		assert.equal((await done).code, 0);
+	});
+	await withInstall(async (t) => {
+		// The updater is gone, but the step it started (npm, say) still runs.
+		const stepProcess = spawn("sleep", ["30"]);
+		try {
+			t.holdLock(deadPid(), { step: stepProcess.pid });
+			const { child, done, printed } = t.upgradeLater(["--if-due"]);
+			await printed("Waiting for another pi-sandbox update");
+			assert.equal(child.exitCode, null);
+			stepProcess.kill();
+			await new Promise((r) => stepProcess.on("close", r));
+			assert.equal((await done).code, 0);
+		} finally {
+			stepProcess.kill();
+		}
+	});
+});
+
+test("a lock whose updater is gone and whose step is a zombie is taken over, not waited on", () =>
+	withInstall(async (t) => {
+		// A child that exits under a parent that never reaps it: a zombie, which kill(0) still finds.
+		const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 30"]);
+		try {
+			const zombie = await new Promise((resolve) => parent.stdout.once("data", (d) => resolve(Number(String(d).trim()))));
+			await new Promise((r) => setTimeout(r, 300));
+			t.holdLock(deadPid(), { step: zombie });
+			const r = t.upgrade(["--if-due"]);
+			assert.equal(r.code, 0, r.out);
+			assert.doesNotMatch(r.out, /Waiting/);
+			assert.equal(fs.existsSync(t.lockDir), false);
+		} finally {
+			parent.kill();
+		}
+	}));
+
+test("two launches finding the same abandoned lock: one takes it over, the other waits", () =>
+	withInstall(async (t) => {
+		t.holdLock(deadPid());
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		const a = t.upgradeLater([], { SLEEP_STEP: "dependencies" });
+		const b = t.upgradeLater([], { SLEEP_STEP: "dependencies" });
+		const [ra, rb] = await Promise.all([a.done, b.done]);
+		assert.equal(ra.code, 0, ra.out);
+		assert.equal(rb.code, 0, rb.out);
+		// One update ran; the other found it done.
+		assert.equal(`${ra.out}${rb.out}`.match(/Updating pi-sandbox/g)?.length, 1);
+		assert.deepEqual(t.steps(), ["dependencies", "launcher", "check"]);
+		assert.equal(t.head(), "v0.4.0");
+		assert.equal(fs.existsSync(t.lockDir), false);
+	}));
+
+test("nothing newer, or a check already made this hour, does nothing", () =>
+	withInstall((t) => {
+		assert.equal(t.upgrade().code, 0);
+		assert.equal(t.head(), "v0.3.0");
+		assert.deepEqual(t.steps(), []);
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		assert.equal(t.upgrade(["--if-due"]).code, 0);
+		assert.equal(t.head(), "v0.3.0");
+		const journal = t.journal();
+		journal.checkedAt = new Date(Date.now() - 2 * 3600_000).toISOString();
+		fs.writeFileSync(t.journalFile(), JSON.stringify(journal));
+		assert.equal(t.upgrade(["--if-due"]).code, 0);
+		assert.equal(t.head(), "v0.4.0");
+	}));
+
+test("releases that can't be reached or fetched carry on, and aren't retried for ten minutes", async () => {
+	await withInstall((t) => {
+		const missing = { PI_SANDBOX_RELEASES_URL: pathToFileURL(path.join(t.tmp, "missing.json")).href };
+		const r = t.upgrade(["--if-due"], missing);
+		assert.equal(r.code, 0, r.out);
+		assert.match(r.out, /could not check for a newer pi-sandbox .*carrying on with 0\.3\.0/);
+		assert.equal(t.upgrade(["--if-due"], missing).out, "");
+	});
+	await withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		sh(t.root, "git", ["config", "--unset-all", `url.${path.join(t.tmp, "remote.git")}.insteadOf`]);
@@ -330,105 +514,57 @@ test("a release that can't be fetched counts as a failed check, not a refusal", 
 		assert.equal(r.code, 0, r.out);
 		assert.match(r.out, /could not check for a newer pi-sandbox \(fetching v0\.4\.0 failed/);
 		assert.equal(t.head(), "v0.3.0");
-		assert.ok(t.readState().checkFailedAt);
-	} finally {
-		t.cleanup();
-	}
+		assert.ok(t.journal().checkFailedAt);
+	});
 });
 
-test("nothing newer, or a check already made this hour, does nothing", () => {
-	const t = setup();
-	try {
-		assert.equal(t.upgrade().code, 0);
-		assert.equal(t.head(), "v0.3.0");
-		assert.deepEqual(t.steps(), []);
-		// --if-due right after a check doesn't look again, even with a newer release out.
-		t.release("0.4.0");
+test("a release that isn't one to install is refused: draft, prerelease, lightweight, off main, mislabelled", async () => {
+	for (const extra of [{ draft: true }, { prerelease: true }]) {
+		await withInstall((t) => {
+			t.release("0.4.0");
+			t.latest("v0.4.0", extra);
+			const r = t.upgrade();
+			assert.equal(r.code, 3, r.out);
+			assert.match(r.out, /REFUSED: the latest release \(v0\.4\.0\) is a draft or a prerelease/);
+			assert.equal(t.head(), "v0.3.0");
+		});
+	}
+	await withInstall((t) => {
+		t.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.4.0" })}\n`);
+		t.g("commit", "-qam", "0.4.0");
+		t.g("tag", "v0.4.0");
+		t.g("push", "-q", "origin", "main", "v0.4.0");
 		t.latest("v0.4.0");
-		assert.equal(t.upgrade(["--if-due"]).code, 0);
-		assert.equal(t.head(), "v0.3.0");
-		// Once the hour has passed it does.
-		fs.writeFileSync(path.join(t.state, "upgrade.json"), JSON.stringify({ checkedAt: new Date(Date.now() - 2 * 3600_000).toISOString() }));
-		assert.equal(t.upgrade(["--if-due"]).code, 0);
-		assert.equal(t.head(), "v0.4.0");
-	} finally {
-		t.cleanup();
-	}
-});
-
-test("a check that can't reach the releases carries on, and isn't retried for ten minutes", () => {
-	const t = setup();
-	try {
-		const r = t.upgrade(["--if-due"], { PI_SANDBOX_RELEASES_URL: pathToFileURL(path.join(t.tmp, "missing.json")).href });
-		assert.equal(r.code, 0, r.out);
-		assert.match(r.out, /could not check for a newer pi-sandbox .*carrying on with 0\.3\.0/);
-		const again = t.upgrade(["--if-due"], { PI_SANDBOX_RELEASES_URL: pathToFileURL(path.join(t.tmp, "missing.json")).href });
-		assert.equal(again.out, "");
-	} finally {
-		t.cleanup();
-	}
-});
-
-test("a release tag that isn't annotated, on main, or the version it claims is refused", () => {
-	const lightweight = setup();
-	try {
-		lightweight.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.4.0" })}\n`);
-		lightweight.g("commit", "-qam", "0.4.0");
-		lightweight.g("tag", "v0.4.0");
-		lightweight.g("push", "-q", "origin", "main", "v0.4.0");
-		lightweight.latest("v0.4.0");
-		const r = lightweight.upgrade();
+		const r = t.upgrade();
 		assert.equal(r.code, 3, r.out);
 		assert.match(r.out, /REFUSED: v0\.4\.0 is not an annotated tag/);
-		assert.equal(lightweight.head(), "v0.3.0");
-	} finally {
-		lightweight.cleanup();
-	}
-	const offMain = setup();
-	try {
-		offMain.g("switch", "-q", "-c", "side");
-		offMain.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.4.0" })}\n`);
-		offMain.g("commit", "-qam", "0.4.0");
-		offMain.g("tag", "-a", "v0.4.0", "-m", "0.4.0");
-		offMain.g("push", "-q", "origin", "v0.4.0");
-		offMain.latest("v0.4.0");
-		const r = offMain.upgrade();
+	});
+	await withInstall((t) => {
+		t.g("switch", "-q", "-c", "side");
+		t.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.4.0" })}\n`);
+		t.g("commit", "-qam", "0.4.0");
+		t.g("tag", "-a", "v0.4.0", "-m", "0.4.0");
+		t.g("push", "-q", "origin", "v0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade();
 		assert.equal(r.code, 3, r.out);
 		assert.match(r.out, /REFUSED: v0\.4\.0 is not on origin's main/);
-		assert.equal(offMain.head(), "v0.3.0");
-		assert.deepEqual(offMain.steps(), []);
-	} finally {
-		offMain.cleanup();
-	}
-	const mislabelled = setup();
-	try {
-		mislabelled.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.3.1" })}\n`);
-		mislabelled.g("commit", "-qam", "0.3.1");
-		mislabelled.g("tag", "-a", "v0.4.0", "-m", "0.4.0");
-		mislabelled.g("push", "-q", "origin", "main", "v0.4.0");
-		mislabelled.latest("v0.4.0");
-		const r = mislabelled.upgrade();
+		assert.deepEqual(t.steps(), []);
+	});
+	await withInstall((t) => {
+		t.write("package.json", `${JSON.stringify({ name: "pi-sandbox", version: "0.3.1" })}\n`);
+		t.g("commit", "-qam", "0.3.1");
+		t.g("tag", "-a", "v0.4.0", "-m", "0.4.0");
+		t.g("push", "-q", "origin", "main", "v0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade();
 		assert.equal(r.code, 3, r.out);
 		assert.match(r.out, /REFUSED: v0\.4\.0 carries package\.json version 0\.3\.1, not 0\.4\.0/);
-	} finally {
-		mislabelled.cleanup();
-	}
-	const prerelease = setup();
-	try {
-		prerelease.release("0.4.0");
-		prerelease.latest("v0.4.0", { prerelease: true });
-		const r = prerelease.upgrade();
-		assert.equal(r.code, 0, r.out);
-		assert.match(r.out, /draft or a prerelease/);
-		assert.equal(prerelease.head(), "v0.3.0");
-	} finally {
-		prerelease.cleanup();
-	}
+	});
 });
 
-test("a checkout with local changes isn't moved", () => {
-	const t = setup();
-	try {
+test("a checkout with local changes isn't moved", () =>
+	withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		fs.appendFileSync(path.join(t.root, "package.json"), " ");
@@ -436,22 +572,16 @@ test("a checkout with local changes isn't moved", () => {
 		assert.equal(r.code, 3, r.out);
 		assert.match(r.out, /has local changes/);
 		assert.deepEqual(t.steps(), []);
-	} finally {
-		t.cleanup();
-	}
-});
+	}));
 
-test("a development checkout, not a Pi git package, is left alone", () => {
-	const t = setup();
-	try {
+test("a development checkout, not a Pi git package, is left alone", () =>
+	withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		const r = t.upgrade([], { PI_SANDBOX_ROOT: t.work });
 		assert.equal(r.code, 0, r.out);
 		assert.match(r.out, /is not installed as a Pi git package/);
-		// The launcher's hourly check says nothing at all.
+		// The launcher's hourly check and bootstrap's journal reset say nothing at all.
 		assert.equal(t.upgrade(["--if-due"], { PI_SANDBOX_ROOT: t.work }).out, "");
-	} finally {
-		t.cleanup();
-	}
-});
+		assert.equal(t.upgrade(["--clear-journal"], { PI_SANDBOX_ROOT: t.work }).out, "");
+	}));

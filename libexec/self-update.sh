@@ -148,8 +148,13 @@ if [ "${PI_SANDBOX_UNSAFE:-0}" != "1" ]; then
       # failed check or update carries on with the version installed.
       pi_upgrade=${PI_SANDBOX_ROOT:-$pi_sandbox_root}/libexec/upgrade.mjs
       if [ "${PI_SANDBOX_AUTO_UPGRADE:-1}" != "0" ] && [ -r "$pi_upgrade" ]; then
-        PI_CODING_AGENT_DIR=${PI_CODING_AGENT_DIR:-$pi_agent_dir} node "$pi_upgrade" --if-due ||
-          printf '[pi-sandbox] Continuing with the installed pi-sandbox.\n' >&2
+        pi_upgrade_status=0
+        PI_CODING_AGENT_DIR=${PI_CODING_AGENT_DIR:-$pi_agent_dir} node "$pi_upgrade" --if-due || pi_upgrade_status=$?
+        case "$pi_upgrade_status" in
+          0) ;;
+          4) printf '[pi-sandbox] WARN: pi-sandbox is half-updated and needs repair (see above); the preflight decides whether this session can start.\n' >&2 ;;
+          *) printf '[pi-sandbox] Continuing with the installed pi-sandbox.\n' >&2 ;;
+        esac
       fi
       pi_preflight=${PI_SANDBOX_ROOT:-$pi_sandbox_root}/extensions/sandbox/preflight.mjs
       if [ ! -r "$pi_preflight" ]; then

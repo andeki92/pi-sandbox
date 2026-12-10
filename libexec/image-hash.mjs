@@ -13,10 +13,14 @@ import { fileURLToPath } from "node:url";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Where pi-sandbox keeps machine state: the image hash, the upgrade check. */
+/**
+ * Where pi-sandbox keeps its update state: the image recipe and the upgrade journal.
+ * Under Pi's agent dir, which the sandbox refuses to mount, so nothing in a guest
+ * can write what decides how the host is updated.
+ */
 export function stateDir(env = process.env) {
 	if (env.PI_SANDBOX_STATE_DIR) return env.PI_SANDBOX_STATE_DIR;
-	return path.join(env.XDG_STATE_HOME || path.join(env.HOME || os.homedir(), ".local", "state"), "pi-sandbox");
+	return path.join(env.PI_CODING_AGENT_DIR || path.join(env.HOME || os.homedir(), ".pi", "agent"), "pi-sandbox");
 }
 
 export function imageRecipeHash(root = PACKAGE_ROOT) {
