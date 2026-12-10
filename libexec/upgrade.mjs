@@ -46,7 +46,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 // Only Node built-ins below these: the updater runs while node_modules is moved aside.
 import { DEFAULT_CUSTOM_IMAGE_TAG } from "../extensions/sandbox/backend.ts";
-import { loadSandboxConfig } from "../extensions/sandbox/config.ts";
+import { expandHomePath, loadSandboxConfig } from "../extensions/sandbox/config.ts";
 import { imageRecipeHash, recordedImageHash, recordImageHash, stateDir } from "./image-hash.mjs";
 
 const env = process.env;
@@ -245,19 +245,29 @@ function launcherAndCheck() {
 	// From a directory the preflight accepts as a workspace.
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-upgrade-"));
 	try {
-		step("check", "node", [path.join(ROOT, "extensions", "sandbox", "preflight.mjs")], { cwd, env: { PI_CODING_AGENT_DIR: AGENT_DIR } });
+		// A relative PI_SANDBOX_CONFIG means the launch directory, as in a session: keep it meaning that from here.
+		const config = env.PI_SANDBOX_CONFIG?.trim() ? { PI_SANDBOX_CONFIG: path.resolve(expandHomePath(env.PI_SANDBOX_CONFIG.trim())) } : {};
+		step("check", "node", [path.join(ROOT, "extensions", "sandbox", "preflight.mjs")], { cwd, env: { PI_CODING_AGENT_DIR: AGENT_DIR, ...config } });
 	} finally {
 		fs.rmSync(cwd, { recursive: true, force: true });
 	}
 }
 
-/** Whether the managed image is in the local store for this machine's architecture; true when it can't be told. */
+/**
+ * Whether the managed image is in the local store; true when it can't be told. Asks the
+ * store only (`image ls`, as build-image.sh does): `image inspect` of a missing tag goes
+ * to Gondolin's registry, which could stall the launch. Bounded all the same.
+ */
 function managedImagePresent() {
+	if (env.PI_SANDBOX_UPGRADE_STEP) return run(env.PI_SANDBOX_UPGRADE_STEP, ["image-present"], { env }).status === 0;
+	const r = run(path.join(ROOT, "node_modules", ".bin", "gondolin"), ["image", "ls"], { timeout: 10_000 });
+	if (r.error || r.status !== 0) return true;
+	// Lines read "<tag>  aarch64=<build id> x86_64=<build id>": the tag, built for this machine.
 	const arch = { arm64: "aarch64", x64: "x86_64" }[process.arch] ?? process.arch;
-	const r = env.PI_SANDBOX_UPGRADE_STEP
-		? run(env.PI_SANDBOX_UPGRADE_STEP, ["image-present"], { env })
-		: run(path.join(ROOT, "node_modules", ".bin", "gondolin"), ["image", "inspect", DEFAULT_CUSTOM_IMAGE_TAG, "--arch", arch]);
-	return r.error ? true : r.status === 0;
+	return r.stdout.split("\n").some((line) => {
+		const [tag, ...targets] = line.trim().split(/\s+/);
+		return tag === DEFAULT_CUSTOM_IMAGE_TAG && targets.some((t) => t.startsWith(`${arch}=`));
+	});
 }
 
 /** Rebuild the managed image when it is missing or its recipe differs from the one it was built from; true if it did. */

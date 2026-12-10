@@ -22,6 +22,7 @@ const URL_ = "https://github.com/acme/pi-sandbox";
 const FAKE_STEP = `#!/bin/sh
 if [ "$1" = image-present ]; then [ -n "\${IMAGE_MISSING:-}" ] && exit 1; exit 0; fi
 printf '%s\\n' "$1" >> "$STEP_LOG"
+[ "$1" = check ] && [ -n "\${CONFIG_LOG:-}" ] && printf '%s' "\${PI_SANDBOX_CONFIG:-}" > "$CONFIG_LOG"
 if [ "$1" = "\${BREAK_JOURNAL_AT:-}" ]; then rm -f "$JOURNAL"; mkdir "$JOURNAL"; echo "$1 broke" >&2; exit 1; fi
 [ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
 [ "$1" = "\${FAIL_STEP:-}" ] && { echo "$1 broke" >&2; exit 1; }
@@ -524,9 +525,23 @@ test("a launch waits for an update in progress, even one whose updater died mid-
 test("a lock whose updater is gone and whose step is a zombie is taken over, not waited on", () =>
 	withInstall(async (t) => {
 		// A child that exits under a parent that never reaps it: a zombie, which kill(0) still finds.
-		const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 30"]);
+		// It exits only once told to, after the shell has become the non-reaping `sleep`.
+		const go = path.join(t.tmp, "go");
+		const parent = spawn("sh", ["-c", 'while [ ! -e "$0" ]; do sleep 0.05; done & echo $!; exec sleep 30', go]);
 		try {
 			const zombie = await new Promise((resolve) => parent.stdout.once("data", (d) => resolve(Number(String(d).trim()))));
+			const command = () => {
+				try {
+					return fs.readFileSync(`/proc/${parent.pid}/cmdline`, "utf8").split("\0")[0];
+				} catch {
+					return spawnSync("ps", ["-o", "comm=", "-p", String(parent.pid)], { encoding: "utf8" }).stdout.trim();
+				}
+			};
+			for (const deadline = Date.now() + 5000; !/(^|\/)sleep$/.test(command()); ) {
+				assert.ok(Date.now() < deadline, `the fixture's shell never became sleep (${JSON.stringify(command())})`);
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			fs.writeFileSync(go, "");
 			// The fixture must really be a zombie, or this would only test an ordinary dead pid.
 			// As the updater reads it: /proc on Linux, ps elsewhere (macOS).
 			const state = () => {
@@ -560,6 +575,16 @@ test("a relative PI_SANDBOX_STATE_DIR still records each step's pid in the lock"
 		assert.doesNotMatch(r.out, /pid couldn't be recorded|No such file/);
 		assert.equal(t.head(), "v0.4.0");
 		assert.ok(fs.existsSync(path.join(t.tmp, "state")));
+	}));
+
+test("the update's preflight reads a relative PI_SANDBOX_CONFIG from the launch directory, as a session does", () =>
+	withInstall((t) => {
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		const logged = path.join(t.tmp, "config.log");
+		const r = t.upgrade([], { PI_SANDBOX_CONFIG: "cfg/sandbox.toml", CONFIG_LOG: logged }, { cwd: t.tmp });
+		assert.equal(r.code, 0, r.out);
+		assert.equal(fs.readFileSync(logged, "utf8"), path.join(t.tmp, "cfg", "sandbox.toml"));
 	}));
 
 test("a launch that waits out the lock and still finds it held exits 5", () =>
