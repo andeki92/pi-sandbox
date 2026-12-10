@@ -406,7 +406,7 @@ assertCheck("a bridged command's subcommand allowlist is enforced", rc("bridgeSu
 assertCheck("bridged commands run only from inside the project", rc("bridgeOutside") !== 0 && /only from inside the project/.test(out("bridgeOutside")), out("bridgeOutside"));
 assertCheck("bridged commands get no host secrets in their environment", rc("bridgeEnv") === 0 && !/DECOY_|GITHUB_TOKEN|KUBECONFIG|AWS_/.test(out("bridgeEnv")), out("bridgeEnv").slice(0, 300));
 assertCheck("bridged commands receive stdin", rc("bridgeStdin") === 0 && out("bridgeStdin") === "piped\n", out("bridgeStdin"));
-assertCheck("orphaned guest processes are reaped (no zombies left behind)", rc("orphanSpawn") === 0 && rc("orphanZombies") === 0 && Number(/zombies=(\d+)/.exec(out("orphanZombies"))?.[1] ?? Infinity) <= 5, out("orphanZombies") || out("orphanSpawn"));
+assertCheck("orphaned guest processes are reaped (no zombies left behind)", rc("orphanSpawn") === 0 && rc("orphanZombies") === 0 && Number(/zombies=(\d+)/.exec(out("orphanZombies"))?.[1] ?? Infinity) <= 5, `${(out("orphanZombies") || out("orphanSpawn")).trim()} (an image from before tini was added: run pi-sandbox build-image --force)`);
 assertCheck("listing /mnt/c fails inside VM", rc("mntC") !== 0, out("mntC"));
 assertCheck("powershell.exe unreachable inside VM", rc("powershell") !== 0 && !out("powershell").includes("pwned"), out("powershell"));
 assertCheck("non-allowlisted host (example.com) blocked", /403|Forbidden|denied|blocked/i.test(out("blockedHost")) && !out("blockedHost").includes("Example Domain"), out("blockedHost").slice(0, 200));
