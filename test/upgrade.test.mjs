@@ -22,7 +22,7 @@ const URL_ = "https://github.com/acme/pi-sandbox";
 const FAKE_STEP = `#!/bin/sh
 if [ "$1" = image-present ]; then [ -n "\${IMAGE_MISSING:-}" ] && exit 1; exit 0; fi
 printf '%s\\n' "$1" >> "$STEP_LOG"
-[ "$1" = check ] && [ -n "\${CONFIG_LOG:-}" ] && printf '%s' "\${PI_SANDBOX_CONFIG:-}" > "$CONFIG_LOG"
+[ "$1" = check ] && [ -n "\${CONFIG_LOG:-}" ] && printf '%s\\n%s\\n%s' "\${PI_SANDBOX_CONFIG:-}" "\${PI_SANDBOX_CONFIG_DIR:-}" "\${PI_CODING_AGENT_DIR:-}" > "$CONFIG_LOG"
 if [ "$1" = "\${BREAK_JOURNAL_AT:-}" ]; then rm -f "$JOURNAL"; mkdir "$JOURNAL"; echo "$1 broke" >&2; exit 1; fi
 [ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
 [ "$1" = "\${FAIL_STEP:-}" ] && { echo "$1 broke" >&2; exit 1; }
@@ -577,14 +577,15 @@ test("a relative PI_SANDBOX_STATE_DIR still records each step's pid in the lock"
 		assert.ok(fs.existsSync(path.join(t.tmp, "state")));
 	}));
 
-test("the update's preflight reads a relative PI_SANDBOX_CONFIG from the launch directory, as a session does", () =>
+test("the update's preflight reads relative config and agent paths from the launch directory, as a session does", () =>
 	withInstall((t) => {
 		t.release("0.4.0");
 		t.latest("v0.4.0");
 		const logged = path.join(t.tmp, "config.log");
-		const r = t.upgrade([], { PI_SANDBOX_CONFIG: "cfg/sandbox.toml", CONFIG_LOG: logged }, { cwd: t.tmp });
+		const relative = { PI_SANDBOX_CONFIG: "cfg/sandbox.toml", PI_SANDBOX_CONFIG_DIR: "config", PI_CODING_AGENT_DIR: "agent", CONFIG_LOG: logged };
+		const r = t.upgrade([], relative, { cwd: t.tmp });
 		assert.equal(r.code, 0, r.out);
-		assert.equal(fs.readFileSync(logged, "utf8"), path.join(t.tmp, "cfg", "sandbox.toml"));
+		assert.deepEqual(fs.readFileSync(logged, "utf8").split("\n"), [path.join(t.tmp, "cfg", "sandbox.toml"), path.join(t.tmp, "config"), t.agent]);
 	}));
 
 test("a launch that waits out the lock and still finds it held exits 5", () =>

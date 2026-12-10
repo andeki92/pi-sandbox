@@ -51,7 +51,8 @@ import { imageRecipeHash, recordedImageHash, recordImageHash, stateDir } from ".
 
 const env = process.env;
 const ROOT = fs.realpathSync(env.PI_SANDBOX_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
-const AGENT_DIR = env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
+// Absolute, like every path a step is handed: steps run from other directories.
+const AGENT_DIR = path.resolve(env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"));
 // Absolute: steps run in other directories and write their pid into the lock.
 const STATE_DIR = path.resolve(stateDir(env));
 // One journal per checkout: two installs under one account never act on each other's.
@@ -245,8 +246,11 @@ function launcherAndCheck() {
 	// From a directory the preflight accepts as a workspace.
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-upgrade-"));
 	try {
-		// A relative PI_SANDBOX_CONFIG means the launch directory, as in a session: keep it meaning that from here.
-		const config = env.PI_SANDBOX_CONFIG?.trim() ? { PI_SANDBOX_CONFIG: path.resolve(expandHomePath(env.PI_SANDBOX_CONFIG.trim())) } : {};
+		// Relative config paths mean the launch directory, as in a session: keep them meaning that from here.
+		const config = {};
+		for (const key of ["PI_SANDBOX_CONFIG", "PI_SANDBOX_CONFIG_DIR"]) {
+			if (env[key]?.trim()) config[key] = path.resolve(expandHomePath(env[key].trim()));
+		}
 		step("check", "node", [path.join(ROOT, "extensions", "sandbox", "preflight.mjs")], { cwd, env: { PI_CODING_AGENT_DIR: AGENT_DIR, ...config } });
 	} finally {
 		fs.rmSync(cwd, { recursive: true, force: true });
