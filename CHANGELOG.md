@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- pi-sandbox keeps itself on its latest release. The `pi` launcher checks GitHub at most once an hour and installs a newer release before the session starts: the tag must be annotated, on `main` and match `package.json`, a failed step puts the previous version back, and the guest image is rebuilt only when `image/` changed. `pi-sandbox upgrade` does it now, `--check` only reports, and `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off. The first update rebuilds the image once, since an image built before this has no recorded recipe. Moving onto this release is still manual: `pi-sandbox bootstrap` from a checkout of its tag.
+- pi-sandbox keeps itself on its latest release. The `pi` launcher checks GitHub at most once an hour and installs a newer release before the session starts: the tag must be annotated, on `main` and match `package.json`, a failed step puts the previous version back, and the guest image is rebuilt only when `image/` changed. `pi-sandbox upgrade` does it now, `--check` only reports, and `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off. The first update rebuilds the image once, since an image built before this has no recorded recipe. Moving onto this release is still manual, once: check out its tag in the managed package directory (`~/.pi/agent/git/github.com/andeki92/pi-sandbox`) and run `bin/pi-sandbox bootstrap` there. Bootstrapping a checkout anywhere else registers that path instead, and it is never updated.
 
 ## [0.3.0] - 2026-12-09
 

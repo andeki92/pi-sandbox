@@ -62,7 +62,7 @@ Installed this way, pi-sandbox keeps itself on its latest release. Before a sess
 - **When something fails:** a failed step puts the previous version back. Without network, the session starts on the installed version with a warning, and the check is tried again after ten minutes.
 - **Doing it by hand:** `pi-sandbox upgrade` updates now. `pi-sandbox upgrade --check` only reports. `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off.
 
-A development checkout is never upgraded.
+A development checkout is never upgraded. An install made before updates existed moves onto the first release that has them by hand, once: check out that tag in `~/.pi/agent/git/github.com/andeki92/pi-sandbox` and run `bin/pi-sandbox bootstrap` there.
 
 ## Commands
 
