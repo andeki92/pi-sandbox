@@ -22,7 +22,7 @@ const URL_ = "https://github.com/acme/pi-sandbox";
 const FAKE_STEP = `#!/bin/sh
 if [ "$1" = image-present ]; then [ -n "\${IMAGE_MISSING:-}" ] && exit 1; exit 0; fi
 printf '%s\\n' "$1" >> "$STEP_LOG"
-[ -n "\${PATHS_LOG:-}" ] && printf '%s %s %s %s %s %s\\n' "$1" "\${PI_CODING_AGENT_DIR:-}" "\${PI_SANDBOX_CONFIG:-}" "\${PI_SANDBOX_CONFIG_DIR:-}" "\${PI_SANDBOX_QEMU_PATH:-}" "\${GONDOLIN_KRUN_RUNNER:-}" >> "$PATHS_LOG"
+[ -n "\${PATHS_LOG:-}" ] && printf '%s %s %s %s %s %s %s\\n' "$1" "\${PI_CODING_AGENT_DIR:-}" "\${PI_BIN_DIR:-}" "\${PI_SANDBOX_CONFIG:-}" "\${PI_SANDBOX_CONFIG_DIR:-}" "\${PI_SANDBOX_QEMU_PATH:-}" "\${GONDOLIN_KRUN_RUNNER:-}" >> "$PATHS_LOG"
 if [ "$1" = "\${BREAK_JOURNAL_AT:-}" ]; then rm -f "$JOURNAL"; mkdir "$JOURNAL"; echo "$1 broke" >&2; exit 1; fi
 [ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
 [ "$1" = "\${FAIL_STEP:-}" ] && { echo "$1 broke" >&2; exit 1; }
@@ -584,6 +584,7 @@ test("every step gets relative paths resolved from the launch directory, as a se
 		const logged = path.join(t.tmp, "paths.log");
 		const relative = {
 			PI_CODING_AGENT_DIR: "agent",
+			PI_BIN_DIR: "bin",
 			PI_SANDBOX_CONFIG: "cfg/sandbox.toml",
 			PI_SANDBOX_CONFIG_DIR: "config",
 			PI_SANDBOX_QEMU_PATH: "bin/qemu",
@@ -592,10 +593,46 @@ test("every step gets relative paths resolved from the launch directory, as a se
 		};
 		const r = t.upgrade([], relative, { cwd: t.tmp });
 		assert.equal(r.code, 0, r.out);
-		const expected = [t.agent, path.join(t.tmp, "cfg", "sandbox.toml"), path.join(t.tmp, "config"), path.join(t.tmp, "bin", "qemu"), path.join(t.tmp, "bin", "krun")].join(" ");
+		const expected = [t.agent, path.join(t.tmp, "bin"), path.join(t.tmp, "cfg", "sandbox.toml"), path.join(t.tmp, "config"), path.join(t.tmp, "bin", "qemu"), path.join(t.tmp, "bin", "krun")].join(" ");
 		// The launcher refresh (run from the checkout) and the check (run from a temporary directory) alike.
 		assert.deepEqual(fs.readFileSync(logged, "utf8").trim().split("\n"), ["dependencies", "launcher", "check"].map((step) => `${step} ${expected}`));
 	}));
+
+// self-update.sh writes the launcher with perl, which every supported host has (this test's VM may not).
+const hasPerl = spawnSync("perl", ["-e", "1"]).status === 0;
+
+test("the launcher refresh never installs Pi: --launcher-only rewrites the launcher or fails", { skip: !hasPerl && "perl isn't installed here" }, () => {
+	const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "launcher-only-")));
+	try {
+		const agent = path.join(tmp, "agent");
+		const bin = path.join(tmp, "bin");
+		const release = path.join(agent, "install", "releases", "1.8.0", "node_modules", ".bin");
+		fs.mkdirSync(release, { recursive: true });
+		fs.writeFileSync(path.join(release, "pi"), "#!/bin/sh\necho 1.8.0\n", { mode: 0o755 });
+		fs.writeFileSync(path.join(agent, "install", "current-version"), "1.8.0\n");
+		const root = path.resolve(path.dirname(SCRIPT), "..");
+		const selfUpdate = (args) => {
+			// Every installer endpoint is unreachable: any attempt to install fails loudly.
+			const environment = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_BIN_DIR: bin, PI_SANDBOX_ROOT: root, PI_LATEST_VERSION_URL: "http://127.0.0.1:9/", PI_INSTALLER_API_BASE: "http://127.0.0.1:9" };
+			const r = spawnSync("bash", [path.join(root, "libexec", "self-update.sh"), ...args], { encoding: "utf8", env: environment });
+			return { code: r.status, out: r.stdout + r.stderr };
+		};
+		// No bin link yet (as with a bin dir the updater couldn't see): still only the launcher is written.
+		const ok = selfUpdate(["--launcher-only", "--version", "1.8.0"]);
+		assert.equal(ok.code, 0, ok.out);
+		assert.match(ok.out, /Sandboxed launcher refreshed for Pi 1\.8\.0/);
+		assert.match(fs.readFileSync(path.join(agent, "bin", "pi"), "utf8"), new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+		assert.equal(fs.existsSync(bin), false);
+		// A release that isn't the installed one is refused, not installed.
+		const missing = selfUpdate(["--launcher-only", "--version", "1.9.0"]);
+		assert.equal(missing.code, 1, missing.out);
+		assert.match(missing.out, /repair it with: pi-sandbox update/);
+		assert.doesNotMatch(missing.out, /Installing Pi/);
+		assert.equal(selfUpdate(["--launcher-only"]).code, 2);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
 
 test("a launch that waits out the lock and still finds it held exits 5", () =>
 	withInstall((t) => {

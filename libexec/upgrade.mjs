@@ -86,7 +86,9 @@ const say = (msg) => process.stderr.write(`[pi-sandbox] ${msg}\n`);
  */
 const STEP_ENV = (() => {
 	const resolved = { ...env, PI_SANDBOX_ROOT: ROOT, PI_CODING_AGENT_DIR: AGENT_DIR, PI_SANDBOX_STATE_DIR: STATE_DIR };
-	for (const key of ["PI_SANDBOX_CONFIG", "PI_SANDBOX_CONFIG_DIR", "PI_SANDBOX_QEMU_PATH", "GONDOLIN_KRUN_RUNNER", "PI_SANDBOX_KVM_DEVICE"]) {
+	// Every path variable the steps read (self-update.sh, build-image.sh, the preflight, image-hash.mjs).
+	const paths = ["PI_BIN_DIR", "PI_SANDBOX_CONFIG", "PI_SANDBOX_CONFIG_DIR", "PI_SANDBOX_QEMU_PATH", "GONDOLIN_KRUN_RUNNER", "PI_SANDBOX_KVM_DEVICE"];
+	for (const key of [...paths, "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME", "TMPDIR"]) {
 		const value = env[key]?.trim();
 		if (value) resolved[key] = path.resolve(expandHomePath(value));
 	}
@@ -259,7 +261,8 @@ const npmCi = () => step("dependencies", "npm", ["ci", "--ignore-scripts", "--in
 
 /** The managed launcher for the installed Pi (no Pi download), then the session preflight. */
 function launcherAndCheck() {
-	step("launcher", "bash", [path.join(ROOT, "libexec", "self-update.sh"), "--version", piVersion()]);
+	// Launcher only: never the Pi installer. A release without --launcher-only ignores it and sees --version.
+	step("launcher", "bash", [path.join(ROOT, "libexec", "self-update.sh"), "--launcher-only", "--version", piVersion()]);
 	// From a directory the preflight accepts as a workspace.
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-upgrade-"));
 	try {

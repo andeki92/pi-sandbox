@@ -20,6 +20,7 @@ BIN_DIR="${PI_BIN_DIR:-$HOME/.local/bin}"
 PI_SANDBOX_ROOT="${PI_SANDBOX_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 
 FORCE=0
+LAUNCHER_ONLY=0
 REQUESTED_VERSION=""
 OFFERED_VERSION=""
 
@@ -31,6 +32,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --force)
       FORCE=1
+      shift
+      ;;
+    --launcher-only)
+      # Rewrite the managed launcher for the installed release, and nothing else:
+      # never download or install Pi, never touch the bin link (pi-sandbox upgrade).
+      LAUNCHER_ONLY=1
       shift
       ;;
     --version)
@@ -46,6 +53,8 @@ managed launcher (~/.pi/agent/bin/pi).
 - `pi update` invokes it with the release pi.dev offers (selfUpdateCommand).
 - `--sync` (scripts/pi-bootstrap.sh) installs the latest release.
 - `--version X.Y.Z` installs that exact release (e.g. to roll back).
+- `--launcher-only --version X.Y.Z` only rewrites the launcher, for the managed
+  release X.Y.Z already installed; it fails rather than install anything.
 EOF
       exit 0
       ;;
@@ -75,6 +84,10 @@ if ! node -e 'const [maj,min] = process.versions.node.split(".").map(Number); pr
   exit 1
 fi
 
+if [[ "$LAUNCHER_ONLY" -eq 1 && -z "$REQUESTED_VERSION" ]]; then
+  printf 'pi-self-update: --launcher-only needs --version (the installed Pi release)\n' >&2
+  exit 2
+fi
 TARGET_VERSION="${REQUESTED_VERSION:-$OFFERED_VERSION}"
 if [[ -z "$TARGET_VERSION" ]]; then
   if ! TARGET_VERSION="$(curl -fsSL --max-time 15 -H 'accept: application/json' "$PI_LATEST_VERSION_URL" |
@@ -191,6 +204,16 @@ EOF
 }
 
 MANAGED_RELEASE_BIN="$MANAGED_ROOT/releases/$TARGET_VERSION/node_modules/.bin/pi"
+
+if [[ "$LAUNCHER_ONLY" -eq 1 ]]; then
+  if [[ "$CURRENT_VERSION" != "$TARGET_VERSION" || ! -x "$MANAGED_RELEASE_BIN" ]]; then
+    printf 'pi-self-update: Pi %s is not the managed release installed under %s; repair it with: pi-sandbox update\n' "$TARGET_VERSION" "$MANAGED_ROOT" >&2
+    exit 1
+  fi
+  write_managed_launcher
+  printf 'Sandboxed launcher refreshed for Pi %s.\n' "$TARGET_VERSION"
+  exit 0
+fi
 
 if [[ "$FORCE" -eq 0 && "$CURRENT_VERSION" == "$TARGET_VERSION" && -x "$MANAGED_RELEASE_BIN" && -L "$BIN_DIR/pi" ]]; then
   # Keep the managed launcher script in sync even when the Pi version itself did not change.
