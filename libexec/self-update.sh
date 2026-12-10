@@ -153,6 +153,8 @@ if [ "${PI_SANDBOX_UNSAFE:-0}" != "1" ]; then
         case "$pi_upgrade_status" in
           0) ;;
           4) printf '[pi-sandbox] WARN: pi-sandbox is half-updated and needs repair (see above); the preflight decides whether this session can start.\n' >&2 ;;
+          5) printf '[pi-sandbox] Not starting while another pi-sandbox update is still installing; try again in a few minutes.\n' >&2
+             exit 1 ;;
           *) printf '[pi-sandbox] Continuing with the installed pi-sandbox.\n' >&2 ;;
         esac
       fi

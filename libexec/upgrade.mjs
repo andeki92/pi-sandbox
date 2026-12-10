@@ -29,13 +29,15 @@
 // Exit status: 0 up to date, updated, or the release could not be reached (the
 // installed version carries on); 1 the update failed and the previous version is
 // back; 3 refused (the release, or this install's state, doesn't pass the checks);
-// 4 the update failed and so did restoring the previous version: the install needs
-// repair, and the next run tries the restore again.
+// 4 the update failed and so did restoring the previous version (or it couldn't be
+// started): the install needs repair, and the next run tries the restore again;
+// 5 another update still held the lock after the wait: no session should start yet.
 //
 // Environment: PI_SANDBOX_ROOT (the package), PI_CODING_AGENT_DIR,
 // PI_SANDBOX_STATE_DIR, PI_SANDBOX_IMAGE and the sandbox config (which image `pi`
 // boots), and test seams: PI_SANDBOX_RELEASES_URL (an http(s) or file: URL of the
-// latest release) and PI_SANDBOX_UPGRADE_STEP (a program run in place of each step).
+// latest release), PI_SANDBOX_UPGRADE_STEP (a program run in place of each step, and
+// asked "image-present"), and PI_SANDBOX_UPGRADE_LOCK_WAIT_MS.
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -50,7 +52,8 @@ import { imageRecipeHash, recordedImageHash, recordImageHash, stateDir } from ".
 const env = process.env;
 const ROOT = fs.realpathSync(env.PI_SANDBOX_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const AGENT_DIR = env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-const STATE_DIR = stateDir(env);
+// Absolute: steps run in other directories and write their pid into the lock.
+const STATE_DIR = path.resolve(stateDir(env));
 // One journal per checkout: two installs under one account never act on each other's.
 const STATE_FILE = path.join(STATE_DIR, `upgrade-${crypto.createHash("sha256").update(ROOT).digest("hex").slice(0, 16)}.json`);
 // One lock for every install: they share the guest image store.
@@ -59,7 +62,7 @@ const CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5000;
 const GIT_FETCH_TIMEOUT_MS = 30_000;
-const LOCK_WAIT_MS = 15 * 60 * 1000;
+const LOCK_WAIT_MS = Number(env.PI_SANDBOX_UPGRADE_LOCK_WAIT_MS) || 15 * 60 * 1000;
 const NODE_MODULES = path.join(ROOT, "node_modules");
 // The installed dependencies, kept aside while an update runs: rolling back must not
 // depend on downloading them again.
@@ -68,6 +71,8 @@ const KEPT_MODULES = path.join(ROOT, ".node_modules.previous");
 class Refusal extends Error {}
 /** The release or its tag couldn't be reached: the installed version carries on. */
 class Unreachable extends Error {}
+/** Another update still holds the lock: its install may be incomplete, so no session should start yet. */
+class Busy extends Error {}
 const say = (msg) => process.stderr.write(`[pi-sandbox] ${msg}\n`);
 
 function run(cmd, args, opts = {}) {
@@ -223,7 +228,9 @@ function managedImage() {
 function step(name, cmd, args, opts = {}) {
 	const options = { cwd: ROOT, ...opts, env: { ...env, PI_SANDBOX_ROOT: ROOT, ...opts.env } };
 	const argv = env.PI_SANDBOX_UPGRADE_STEP ? [env.PI_SANDBOX_UPGRADE_STEP, name, ...args] : [cmd, ...args];
-	const r = run("/bin/sh", ["-c", 'printf %s "$$" > "$0"; exec "$@"', path.join(LOCK_DIR, "step"), ...argv], options);
+	// A step whose pid can't be recorded doesn't start: an unrecorded step could outlive its lock.
+	const r = run("/bin/sh", ["-c", 'printf %s "$$" > "$0" || exit 97; exec "$@"', path.join(LOCK_DIR, "step"), ...argv], options);
+	if (r.status === 97) throw new Error(`${name} didn't start: its pid couldn't be recorded in ${LOCK_DIR}`);
 	if (r.status !== 0) {
 		const detail = `${r.stderr || ""}${r.stdout || ""}`.trim().split("\n").slice(-5).join("\n");
 		throw new Error(`${name} failed${detail ? `:\n${detail}` : ""}`);
@@ -244,11 +251,20 @@ function launcherAndCheck() {
 	}
 }
 
-/** Rebuild the managed image when its recipe differs from the one it was built from; true if it did. */
+/** Whether the managed image is in the local store for this machine's architecture; true when it can't be told. */
+function managedImagePresent() {
+	const arch = { arm64: "aarch64", x64: "x86_64" }[process.arch] ?? process.arch;
+	const r = env.PI_SANDBOX_UPGRADE_STEP
+		? run(env.PI_SANDBOX_UPGRADE_STEP, ["image-present"], { env })
+		: run(path.join(ROOT, "node_modules", ".bin", "gondolin"), ["image", "inspect", DEFAULT_CUSTOM_IMAGE_TAG, "--arch", arch]);
+	return r.error ? true : r.status === 0;
+}
+
+/** Rebuild the managed image when it is missing or its recipe differs from the one it was built from; true if it did. */
 function reconcileImage() {
 	if (!managedImage()) return false;
 	const hash = imageRecipeHash(ROOT);
-	if (hash === recordedImageHash(env)) return false;
+	if (hash === recordedImageHash(env) && managedImagePresent()) return false;
 	say(`The guest image recipe changed: rebuilding ${DEFAULT_CUSTOM_IMAGE_TAG} (a few minutes)...`);
 	step("image", "bash", [path.join(ROOT, "libexec", "build-image.sh"), "--force"], { env: { PI_SANDBOX_IMAGE: DEFAULT_CUSTOM_IMAGE_TAG } });
 	recordImageHash(hash, env);
@@ -260,38 +276,45 @@ function forward(repo, journal) {
 	writeState({ pending: { ...journal, phase: "forward" } });
 	git("-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", journal.target.commit);
 	setPackageSource(repo, `git:${repo}@${journal.target.tag}`);
-	// Journalled before they move, so a rollback knows whether node_modules is still the installed one.
+	// Whether there were dependencies to keep is journalled before anything moves; where they are
+	// is read from disk each time, so a run cut short on either side of the move resumes right.
 	if (!journal.depsMoved) {
 		journal.depsMoved = true;
+		journal.hadModules = fs.existsSync(NODE_MODULES);
 		writeState({ pending: { ...journal, phase: "forward" } });
-		if (fs.existsSync(NODE_MODULES)) fs.renameSync(NODE_MODULES, KEPT_MODULES);
-	} else {
-		// Kept aside by a forward move cut short: those are the installed ones; this is a partial install.
-		fs.rmSync(NODE_MODULES, { recursive: true, force: true });
 	}
+	if (fs.existsSync(KEPT_MODULES)) fs.rmSync(NODE_MODULES, { recursive: true, force: true }); // kept already: this is a partial install
+	else if (journal.hadModules && fs.existsSync(NODE_MODULES)) fs.renameSync(NODE_MODULES, KEPT_MODULES);
+	else fs.rmSync(NODE_MODULES, { recursive: true, force: true });
 	npmCi();
 	launcherAndCheck();
 	reconcileImage();
-	// Installed is recorded first: a backup left by a crash here is cleared by the next fresh update.
 	writeState({ pending: null, installed: journal.target.version });
-	fs.rmSync(KEPT_MODULES, { recursive: true, force: true });
-	say(`Updated pi-sandbox to ${journal.target.version}.`);
 	return 0;
 }
 
 /** Restore the previous version; the journal says "rollback" until it is back. */
 function rollBack(repo, journal) {
-	writeState({ pending: { ...journal, phase: "rollback" } });
+	try {
+		// Nothing is restored unless the journal says a restore is under way.
+		writeState({ pending: { ...journal, phase: "rollback" } });
+	} catch (error) {
+		say(`ERROR: couldn't record the rollback to ${journal.previous.version} (${error.message}), so it wasn't started.`);
+		say(`Repair the install with: ${path.join(ROOT, "bin", "pi-sandbox")} bootstrap`);
+		return 4;
+	}
 	try {
 		git("-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", journal.previous.commit);
 		setPackageSource(repo, journal.previous.source);
+		// Read from disk, so a retry after the backup went home doesn't reinstall over it.
 		if (fs.existsSync(KEPT_MODULES)) {
 			fs.rmSync(NODE_MODULES, { recursive: true, force: true });
 			fs.renameSync(KEPT_MODULES, NODE_MODULES);
-		} else if (journal.depsMoved) {
-			// There were none to keep: install the previous version's.
+		} else if (journal.depsMoved && !journal.hadModules) {
+			// There were none to keep: install the previous version's over the partial install.
 			npmCi();
 		}
+		// Otherwise node_modules is the previous version's: never moved, or already put back.
 		launcherAndCheck();
 	} catch (error) {
 		say(`ERROR: restoring ${journal.previous.version} failed too (${error.message}).`);
@@ -309,11 +332,19 @@ function carryOut(repo, journal) {
 		return rollBack(repo, journal);
 	}
 	try {
-		return forward(repo, journal);
+		forward(repo, journal);
 	} catch (error) {
 		say(`ERROR: the update to ${journal.target.version} failed, so ${journal.previous.version} stays: ${error.message}`);
 		return rollBack(repo, journal);
 	}
+	// Installed and recorded: nothing past here can undo it. A backup that won't go is the next update's to clear.
+	try {
+		fs.rmSync(KEPT_MODULES, { recursive: true, force: true });
+	} catch (error) {
+		say(`WARN: couldn't remove the old dependencies at ${KEPT_MODULES} (${error.message}); the next update clears them.`);
+	}
+	say(`Updated pi-sandbox to ${journal.target.version}.`);
+	return 0;
 }
 
 /**
@@ -329,7 +360,7 @@ function verifiedJournal(repo, pending) {
 	if (!/^[0-9a-f]{40}$/.test(previous.commit) || !isAncestorOfMain(previous.commit)) throw bad("names a previous commit that isn't on origin's main");
 	const base = `git:${repo}`;
 	if (previous.source !== base && !previous.source.startsWith(`${base}@`)) throw bad(`names a package source that isn't ${base}`);
-	return { target, previous, phase, depsMoved: pending.depsMoved === true };
+	return { target, previous, phase, depsMoved: pending.depsMoved === true, hadModules: pending.hadModules !== false };
 }
 
 /** Take the one upgrade lock, waiting out the run that holds it; a lock whose run and step are gone is taken over. */
@@ -394,7 +425,7 @@ async function withLock(fn) {
 			else fs.renameSync(aside, LOCK_DIR);
 			continue;
 		}
-		if (Date.now() > deadline) throw new Error(`another pi-sandbox update (pid ${owner.pid}) still holds ${LOCK_DIR}`);
+		if (Date.now() > deadline) throw new Busy(`another pi-sandbox update (pid ${owner.pid}) is still running; try again in a few minutes`);
 		if (!waiting) say(`Waiting for another pi-sandbox update (pid ${owner.pid}) to finish...`);
 		waiting = true;
 		await new Promise((r) => setTimeout(r, 500));
@@ -409,6 +440,18 @@ async function withLock(fn) {
 	} finally {
 		if (ownerOf(LOCK_DIR)?.token === token) fs.rmSync(LOCK_DIR, { recursive: true, force: true });
 	}
+}
+
+/** Everything checked before anything moves (and before --check offers a release); changes nothing. */
+function readyToMove(repo, tag) {
+	if (git("status", "--porcelain", "--untracked-files=no")) throw new Refusal(`${ROOT} has local changes; not moving it to ${tag}.`);
+	const previousCommit = git("rev-parse", "HEAD");
+	// Recovery only ever goes back to a commit on main, so an update that couldn't be recovered doesn't start.
+	if (!isAncestorOfMain(previousCommit)) throw new Refusal(`${ROOT} is at ${previousCommit.slice(0, 12)}, which isn't on origin's main; check out a release tag there and run bin/pi-sandbox bootstrap.`);
+	const previousSource = settingsFor(repo).source;
+	piVersion();
+	managedImage();
+	return { previousCommit, previousSource };
 }
 
 async function main(mode) {
@@ -460,6 +503,8 @@ async function main(mode) {
 		record({ checkedAt: new Date().toISOString(), latest: tag });
 
 		if (mode === "--check") {
+			// Offered only if `pi-sandbox upgrade` would go ahead: the install's own checks too.
+			if (commit) readyToMove(repo, tag);
 			process.stdout.write(`installed ${current}, latest ${tag.slice(1)}${commit ? ": run pi-sandbox upgrade" : ""}\n`);
 			return 0;
 		}
@@ -473,18 +518,14 @@ async function main(mode) {
 			return 0;
 		}
 
-		// Everything checked before anything moves.
-		if (git("status", "--porcelain", "--untracked-files=no")) throw new Refusal(`${ROOT} has local changes; not moving it to ${tag}.`);
-		const previousSource = settingsFor(repo).source;
-		piVersion();
-		managedImage();
+		const { previousCommit, previousSource } = readyToMove(repo, tag);
 		// A backup no journal accounts for was left by a finished update: not this one's.
 		fs.rmSync(KEPT_MODULES, { recursive: true, force: true });
 
 		say(`Updating pi-sandbox ${current} → ${tag.slice(1)}...`);
 		return carryOut(repo, {
 			target: { tag, version: tag.slice(1), commit },
-			previous: { version: current, commit: git("rev-parse", "HEAD"), source: previousSource },
+			previous: { version: current, commit: previousCommit, source: previousSource },
 		});
 	});
 }
@@ -497,6 +538,10 @@ if (mode && !["--check", "--if-due", "--clear-journal"].includes(mode)) {
 main(mode).then(
 	(code) => process.exit(code),
 	(error) => {
+		if (error instanceof Busy) {
+			say(`ERROR: ${error.message}.`);
+			process.exit(5);
+		}
 		const refused = error instanceof Refusal;
 		say(`${refused ? "REFUSED" : "ERROR"}: ${error.message}`);
 		process.exit(refused ? 3 : 1);

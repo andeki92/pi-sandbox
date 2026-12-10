@@ -3,6 +3,7 @@
 // package, the latest release read from a file, and each install step stood in for.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,10 +16,13 @@ const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "li
 const URL_ = "https://github.com/acme/pi-sandbox";
 
 // Logs each step. FAIL_STEP fails that step every time, FAIL_ONCE_STEP the first time
-// only, KILL_AT_STEP kills the updater there once (as a crash would), and SLEEP_STEP
-// makes that step take a second.
+// only, KILL_AT_STEP kills the updater there once (as a crash would), SLEEP_STEP makes
+// that step take a second, and BREAK_JOURNAL_AT turns the journal into a directory at
+// that step, so it can't be written. "image-present" answers no when IMAGE_MISSING is set.
 const FAKE_STEP = `#!/bin/sh
+if [ "$1" = image-present ]; then [ -n "\${IMAGE_MISSING:-}" ] && exit 1; exit 0; fi
 printf '%s\\n' "$1" >> "$STEP_LOG"
+if [ "$1" = "\${BREAK_JOURNAL_AT:-}" ]; then rm -f "$JOURNAL"; mkdir "$JOURNAL"; echo "$1 broke" >&2; exit 1; fi
 [ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
 [ "$1" = "\${FAIL_STEP:-}" ] && { echo "$1 broke" >&2; exit 1; }
 if [ "$1" = "\${FAIL_ONCE_STEP:-}" ] && [ ! -e "$STEP_LOG.failed" ]; then touch "$STEP_LOG.failed"; echo "$1 broke" >&2; exit 1; fi
@@ -79,6 +83,8 @@ function setup({ imageRecorded = true } = {}) {
 	const stepFile = path.join(tmp, "step");
 	fs.writeFileSync(stepFile, FAKE_STEP, { mode: 0o755 });
 	const stepLog = path.join(tmp, "steps.log");
+	// Where the updater keeps this checkout's journal (keyed by the checkout's path).
+	const journalPath = path.join(state, `upgrade-${crypto.createHash("sha256").update(root).digest("hex").slice(0, 16)}.json`);
 
 	const environmentFor = (extraEnv) => {
 		const inherited = { ...process.env };
@@ -91,11 +97,12 @@ function setup({ imageRecorded = true } = {}) {
 			PI_SANDBOX_RELEASES_URL: pathToFileURL(latestFile).href,
 			PI_SANDBOX_UPGRADE_STEP: stepFile,
 			STEP_LOG: stepLog,
+			JOURNAL: journalPath,
 			...extraEnv,
 		};
 	};
-	const upgrade = (args = [], extraEnv = {}) => {
-		const r = spawnSync("node", [SCRIPT, ...args], { encoding: "utf8", env: environmentFor(extraEnv) });
+	const upgrade = (args = [], extraEnv = {}, { cwd } = {}) => {
+		const r = spawnSync("node", [SCRIPT, ...args], { encoding: "utf8", env: environmentFor(extraEnv), cwd });
 		return { code: r.status, out: r.stdout + r.stderr };
 	};
 	// For runs that must wait on something the test does meanwhile.
@@ -263,6 +270,16 @@ test("an install that is up to date still rebuilds an image that lags its recipe
 		assert.equal(t.head(), "v0.3.0");
 	}));
 
+test("a managed image that is gone is rebuilt, even with its recipe recorded", () =>
+	withInstall((t) => {
+		assert.ok(t.recordedHash());
+		assert.equal(t.upgrade().code, 0);
+		assert.deepEqual(t.steps(), []);
+		const r = t.upgrade([], { IMAGE_MISSING: "1" });
+		assert.equal(r.code, 0, r.out);
+		assert.deepEqual(t.steps(), ["image"]);
+	}));
+
 test("a failed step puts the previous version back, with the dependencies it had", async () => {
 	for (const failing of ["dependencies", "check", "image"]) {
 		await withInstall({ imageRecorded: false }, (t) => {
@@ -303,6 +320,21 @@ test("a rollback that fails too exits 4, and the next run carries on restoring, 
 		assert.equal(t.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.3.0");
 		assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0");
 		assert.equal(t.journal().pending, null);
+		// The first attempt put the kept dependencies back; the retry finds them there, so no npm install.
+		assert.equal(t.steps().filter((s) => s === "dependencies").length, 1);
+	}));
+
+test("a rollback that can't be journalled isn't started, and exits 4", () =>
+	withInstall((t) => {
+		t.installedModules();
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade([], { BREAK_JOURNAL_AT: "check" });
+		assert.equal(r.code, 4, r.out);
+		assert.match(r.out, /couldn't record the rollback to 0\.3\.0 .*so it wasn't started/s);
+		// Nothing was restored: the target checkout and its settings stay, for bootstrap to repair.
+		assert.equal(t.head(), "v0.4.0");
+		assert.equal(t.settings().packages[0], "git:github.com/acme/pi-sandbox@v0.4.0");
 	}));
 
 test("rollback restores an unpinned package source exactly; two entries for the package are refused up front", async () => {
@@ -324,6 +356,23 @@ test("rollback restores an unpinned package source exactly; two entries for the 
 		assert.deepEqual(t.steps(), []);
 	});
 });
+
+test("an install at a commit that isn't on main is refused before anything moves", () =>
+	withInstall((t) => {
+		for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.invalid"], ["commit.gpgsign", "false"]]) sh(t.root, "git", ["config", k, v]);
+		sh(t.root, "git", ["commit", "-q", "--allow-empty", "-m", "local"]);
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		const r = t.upgrade();
+		assert.equal(r.code, 3, r.out);
+		assert.match(r.out, /isn't on origin's main; check out a release tag there/);
+		assert.deepEqual(t.steps(), []);
+		// --check doesn't offer what upgrade would refuse.
+		const check = t.upgrade(["--check"]);
+		assert.equal(check.code, 3, check.out);
+		assert.doesNotMatch(check.out, /run pi-sandbox upgrade/);
+		assert.equal(t.journal().pending, undefined);
+	}));
 
 test("an install whose Pi version marker is missing is refused before anything moves", () =>
 	withInstall((t) => {
@@ -371,6 +420,31 @@ test("an update cut short is finished by the next run, or rolled back if it can'
 		assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0");
 		assert.equal(t.journal().pending, null);
 	});
+});
+
+test("an update cut short between journalling the dependency move and making it keeps the installed dependencies", async () => {
+	for (const outcome of ["finished", "rolled back"]) {
+		await withInstall((t) => {
+			t.installedModules();
+			t.release("0.4.0");
+			t.latest("v0.4.0");
+			t.upgrade([], { KILL_AT_STEP: "launcher" });
+			// Wind back to the moment after the journal said "moved" and before the rename.
+			fs.rmSync(t.modules, { recursive: true, force: true });
+			fs.renameSync(t.kept, t.modules);
+			assert.equal(t.journal().pending.depsMoved, true);
+			const r = t.upgrade(["--if-due"], outcome === "rolled back" ? { FAIL_ONCE_STEP: "check" } : {});
+			assert.equal(r.code, outcome === "rolled back" ? 1 : 0, r.out);
+			if (outcome === "rolled back") {
+				// The installed dependencies were moved aside, not deleted, so they come back.
+				assert.equal(fs.readFileSync(path.join(t.modules, "installed.txt"), "utf8"), "0.3.0");
+				assert.equal(t.head(), "v0.3.0");
+			} else {
+				assert.equal(t.head(), "v0.4.0");
+			}
+			assert.equal(fs.existsSync(t.kept), false, outcome);
+		});
+	}
 });
 
 test("a backup left after a finished update is not taken for the next update's", () =>
@@ -453,7 +527,19 @@ test("a lock whose updater is gone and whose step is a zombie is taken over, not
 		const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 30"]);
 		try {
 			const zombie = await new Promise((resolve) => parent.stdout.once("data", (d) => resolve(Number(String(d).trim()))));
-			await new Promise((r) => setTimeout(r, 300));
+			// The fixture must really be a zombie, or this would only test an ordinary dead pid.
+			// As the updater reads it: /proc on Linux, ps elsewhere (macOS).
+			const state = () => {
+				try {
+					const stat = fs.readFileSync(`/proc/${zombie}/stat`, "utf8");
+					return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+				} catch {}
+				return spawnSync("ps", ["-o", "stat=", "-p", String(zombie)], { encoding: "utf8" }).stdout.trim();
+			};
+			for (const deadline = Date.now() + 5000; !state().startsWith("Z"); ) {
+				assert.ok(state() !== "" && Date.now() < deadline, `pid ${zombie} never became a zombie (state ${JSON.stringify(state())})`);
+				await new Promise((r) => setTimeout(r, 50));
+			}
 			t.holdLock(deadPid(), { step: zombie });
 			const r = t.upgrade(["--if-due"]);
 			assert.equal(r.code, 0, r.out);
@@ -462,6 +548,26 @@ test("a lock whose updater is gone and whose step is a zombie is taken over, not
 		} finally {
 			parent.kill();
 		}
+	}));
+
+test("a relative PI_SANDBOX_STATE_DIR still records each step's pid in the lock", () =>
+	withInstall((t) => {
+		t.release("0.4.0");
+		t.latest("v0.4.0");
+		// Steps run from the checkout; the pid file must be found from there too.
+		const r = t.upgrade([], { PI_SANDBOX_STATE_DIR: "state" }, { cwd: t.tmp });
+		assert.equal(r.code, 0, r.out);
+		assert.doesNotMatch(r.out, /pid couldn't be recorded|No such file/);
+		assert.equal(t.head(), "v0.4.0");
+		assert.ok(fs.existsSync(path.join(t.tmp, "state")));
+	}));
+
+test("a launch that waits out the lock and still finds it held exits 5", () =>
+	withInstall((t) => {
+		t.holdLock(process.pid);
+		const r = t.upgrade(["--if-due"], { PI_SANDBOX_UPGRADE_LOCK_WAIT_MS: "1500" });
+		assert.equal(r.code, 5, r.out);
+		assert.match(r.out, /another pi-sandbox update \(pid \d+\) is still running; try again in a few minutes/);
 	}));
 
 test("two launches finding the same abandoned lock: one takes it over, the other waits", () =>
