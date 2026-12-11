@@ -222,5 +222,9 @@ case "$(uname -s)" in
     ;;
 esac
 
+# The install is whole now: an interrupted automatic update no longer applies.
+PI_CODING_AGENT_DIR="$AGENT_DIR" node "$LIBEXEC/upgrade.mjs" --clear-journal ||
+  warn "Couldn't clear pi-sandbox's update journal; the next launch may resume an old update."
+
 log "Done: Pi $(pi --version 2>/dev/null || echo '?'), package at $PI_SANDBOX_ROOT"
 log "Check it with: pi-sandbox verify"

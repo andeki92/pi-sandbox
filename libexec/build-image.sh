@@ -159,5 +159,10 @@ fi
 "$GONDOLIN_BIN" image import "$BUILD_OUT" --tag "$IMAGE_TAG"
 "$GONDOLIN_BIN" image rm --untagged --yes >/dev/null 2>&1 || true
 
+# The recipe this image was built from, so `pi-sandbox upgrade` rebuilds it only when a release changes image/.
+if [[ "$IMAGE_TAG" == "pi-sandbox:latest" ]]; then
+  node "$PI_SANDBOX_ROOT/libexec/image-hash.mjs" --record "$PI_SANDBOX_ROOT"
+fi
+
 log "Built and tagged $IMAGE_TAG:"
 "$GONDOLIN_BIN" image inspect "$IMAGE_TAG" --arch "$TARGET_ARCH"

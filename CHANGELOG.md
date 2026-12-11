@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- pi-sandbox keeps itself on its latest release. The `pi` launcher checks GitHub at most once an hour and installs a newer release before the session starts, only from an annotated tag on `main` that matches `package.json`. A failed update tries to restore the previous version, with the dependencies it had; an update cut short is carried on by the next launch; a restore that fails too is reported, and `pi-sandbox bootstrap` repairs it. The managed guest image is rebuilt when its recipe changed, including once on an install whose image has no recorded recipe; a custom image is left alone. `pi-sandbox upgrade` does it now, `--check` only reports, and `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off. Moving onto this release is still manual, once: check out its tag in the managed package directory (`~/.pi/agent/git/github.com/andeki92/pi-sandbox`) and run `bin/pi-sandbox bootstrap` there; bootstrapping a checkout anywhere else registers that path instead, and it is never updated.
+
 ## [0.3.0] - 2026-12-09
 
 - Add a `release` skill and `scripts/release.mjs`, with tests: releases come only from a green, verified `main`, and published tags are never moved.
