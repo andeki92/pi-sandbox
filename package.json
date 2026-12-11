@@ -1,6 +1,6 @@
 {
   "name": "pi-sandbox",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run Pi's tools in a fail-closed Gondolin micro-VM: default-deny tools and egress, protected workspace paths, host-side credential injection.",
   "type": "module",
   "private": true,
