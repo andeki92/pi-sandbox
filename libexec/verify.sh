@@ -489,6 +489,11 @@ if grep -q 'preflight.mjs' "$REAL_AGENT_DIR/bin/pi" 2>/dev/null; then
 else
   bad "managed launcher lacks the sandbox preflight (Pi's own updater replaced it?): run pi-sandbox update"
 fi
+if grep -q 'libexec/upgrade.mjs' "$REAL_AGENT_DIR/bin/pi" 2>/dev/null; then
+  ok "managed launcher keeps pi-sandbox on its latest release"
+else
+  bad "managed launcher doesn't check for pi-sandbox releases: run pi-sandbox update"
+fi
 set +e
 UPDATE_OUT="$("$ROOT/libexec/self-update.sh" --version 'not-a-version' 2>&1)"
 UPDATE_RC=$?

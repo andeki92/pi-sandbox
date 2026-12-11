@@ -53,12 +53,25 @@ pi-sandbox verify
 
 From a clone anywhere else (for development), `bin/pi-sandbox bootstrap` registers that checkout by path instead.
 
+### Updates
+
+Installed this way, pi-sandbox keeps itself on its latest release. Before a session starts, the `pi` launcher asks GitHub for the latest release, at most once an hour. If it's newer than the installed version, the launcher installs it, then starts the session:
+
+- **Which release:** GitHub's latest, never a draft or a prerelease. Its tag must be annotated, on `main`, and name the version `package.json` gives at that tag. Anything else is refused and the installed version stays.
+- **What happens:** the checkout moves to the tag and Pi's settings point at it. Then the dependencies are installed (the old ones kept aside), the launcher is refreshed, and the preflight runs. The guest image is rebuilt when its recipe (`image/`) differs from the one it was built from, which takes a few minutes. An image named by `PI_SANDBOX_IMAGE` or `[vm] image`, other than `pi-sandbox:latest`, is never rebuilt.
+- **When something fails:** a failed step tries to restore the previous version, with the dependencies it had. An update cut short (a crash, a closed terminal) is carried on by the next launch. If restoring fails too, `pi-sandbox upgrade` exits 4, the launcher says so, and the next launch tries again; `pi-sandbox bootstrap` repairs it at once. A launch that has waited 15 minutes for another update still running doesn't start. Without network, the session starts on the installed version with a warning, and the check is tried again after ten minutes.
+- **Where it keeps its state:** `~/.pi/agent/pi-sandbox/`, which the sandbox never mounts, so nothing in a guest can steer an update. One lock serialises updates, so a launch waits out one in progress.
+- **Doing it by hand:** `pi-sandbox upgrade` updates now. `pi-sandbox upgrade --check` only reports. `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off.
+
+A development checkout is never upgraded. An install made before updates existed moves onto the first release that has them by hand, once: check out that tag in `~/.pi/agent/git/github.com/andeki92/pi-sandbox` and run `bin/pi-sandbox bootstrap` there.
+
 ## Commands
 
 | Command | |
 |---|---|
 | `pi-sandbox bootstrap [--packages FILE]` | Set everything up (re-run after moving or updating the package) |
 | `pi-sandbox update [--version X.Y.Z]` | Install the latest (or a given) Pi; `pi update` calls this |
+| `pi-sandbox upgrade [--check]` | Install the latest pi-sandbox release now (the launcher does this hourly); `--check` only reports |
 | `pi-sandbox build-image [--force]` | Build the guest image |
 | `pi-sandbox check` | Run the launch preflight in the current directory |
 | `pi-sandbox verify` | End-to-end checks against a real VM, about 50 of them, with decoy credentials |
