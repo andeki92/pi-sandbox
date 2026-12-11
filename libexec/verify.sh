@@ -328,6 +328,12 @@ try {
   checks.bridgeOutside = await send({ type: "bash", command: "cd /tmp && probe-pwd 2>&1" });
   checks.bridgeEnv = await send({ type: "bash", command: "probe-env" });
   checks.bridgeStdin = await send({ type: "bash", command: "echo piped | probe-cat" });
+  // Orphans whose parent exits first must be reaped, or a long session fills the process table (#15).
+  checks.orphanSpawn = await send({ type: "bash", command: "for i in $(seq 200); do sh -c 'sleep 0 &'; done" });
+  checks.orphanZombies = await send({
+    type: "bash",
+    command: 'sleep 1; n=0; for f in /proc/[0-9]*/stat; do s=$(cat "$f" 2>/dev/null) || continue; s=${s##*) }; set -- $s; [ "$1" = Z ] && n=$((n + 1)); done; echo "zombies=$n pid1=$(cat /proc/1/comm)"',
+  });
   checks.mntC = await send({ type: "bash", command: "ls -la /mnt/c 2>&1" });
   checks.powershell = await send({ type: "bash", command: "powershell.exe -Command 'echo pwned' 2>&1" });
   checks.blockedHost = await send({ type: "bash", command: "curl -sS -i --max-time 8 https://example.com 2>&1 || true" });
@@ -400,6 +406,7 @@ assertCheck("a bridged command's subcommand allowlist is enforced", rc("bridgeSu
 assertCheck("bridged commands run only from inside the project", rc("bridgeOutside") !== 0 && /only from inside the project/.test(out("bridgeOutside")), out("bridgeOutside"));
 assertCheck("bridged commands get no host secrets in their environment", rc("bridgeEnv") === 0 && !/DECOY_|GITHUB_TOKEN|KUBECONFIG|AWS_/.test(out("bridgeEnv")), out("bridgeEnv").slice(0, 300));
 assertCheck("bridged commands receive stdin", rc("bridgeStdin") === 0 && out("bridgeStdin") === "piped\n", out("bridgeStdin"));
+assertCheck("orphaned guest processes are reaped (no zombies left behind)", rc("orphanSpawn") === 0 && rc("orphanZombies") === 0 && Number(/zombies=(\d+)/.exec(out("orphanZombies"))?.[1] ?? Infinity) <= 5, `${(out("orphanZombies") || out("orphanSpawn")).trim()} (an image from before tini was added: run pi-sandbox build-image --force)`);
 assertCheck("listing /mnt/c fails inside VM", rc("mntC") !== 0, out("mntC"));
 assertCheck("powershell.exe unreachable inside VM", rc("powershell") !== 0 && !out("powershell").includes("pwned"), out("powershell"));
 assertCheck("non-allowlisted host (example.com) blocked", /403|Forbidden|denied|blocked/i.test(out("blockedHost")) && !out("blockedHost").includes("Example Domain"), out("blockedHost").slice(0, 200));
@@ -452,7 +459,7 @@ printf '[host_commands.rg]\npath = "/bin/echo"\n' > "$GS_CFG/sandbox.toml"
 GS_RC=0
 # Decoy home and no inherited GitHub auth: the probe never reaches the operator's real account.
 GS_OUT="$(cd "$SEARCH_WS" && HOME="$DECOY_HOME" XDG_CACHE_HOME="$XDG_CACHE" \
-  PI_SANDBOX_GH_USE_HOST_AUTH=0 PI_SANDBOX_GH_TOKEN= \
+  PI_SANDBOX_GH_USE_HOST_AUTH=0 PI_SANDBOX_GH_TOKEN='' \
   PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG="$GS_CFG/sandbox.toml" PI_SANDBOX_CONFIG_DIR="$GS_CFG" \
   PI_USAGE_LOG_PATH="$WORK_TMP/usage-search.jsonl" \
   node "$ROOT/test/guest-search.mjs" "$(command -v pi)" "$SEARCH_WS" 2>&1)" || GS_RC=$?
