@@ -39,6 +39,7 @@ import {
 	buildGuestEnv,
 	buildTrustedSkillMounts,
 	evaluateGitHubRepoAccess,
+	expandHomePath,
 	GITHUB_SECRET_HOSTS,
 	loadEgressPolicy,
 	loadSandboxConfig,
@@ -46,6 +47,7 @@ import {
 	resolveBackendConfig,
 	resolveGitHubAuth,
 	resolveHostGitIdentity,
+	sandboxConfigDir,
 } from "./policy.ts";
 import { GUEST_BIN_DIR, handleBridgeRequest, isBridgeRequest, loadHostCommands, writeGuestShims } from "./bridge.ts";
 import { GUEST_GIT_EXCLUDES_DIR, GUEST_GIT_EXCLUDES_FILE, stageHostExcludes } from "./git-excludes.ts";
@@ -244,43 +246,63 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (shimDir) vfsMounts[GUEST_BIN_DIR] = new ReadonlyProvider(new RealFSProvider(shimDir));
 		// The host's global gitignore, read-only; the rest of its git config stays on the host.
-		const excludes = stageHostExcludes(process.env);
+		// This start owns the copy until the VM is up, and removes it if the start fails.
+		const excludes = stageHostExcludes(process.env, {
+			projectDir: realLocalCwd,
+			credentialPaths: [
+				sandboxConfigDir(process.env),
+				...(sandboxConfig.github.tokenFile ? [expandHomePath(sandboxConfig.github.tokenFile)] : []),
+				...(process.env.GH_CONFIG_DIR ? [path.resolve(process.env.GH_CONFIG_DIR)] : []),
+			],
+		});
 		if (excludes.warning) ctx?.ui.notify(`pi-sandbox: ${excludes.warning}`, "warning");
-		excludesDir = excludes.dir;
-		if (excludesDir) vfsMounts[GUEST_GIT_EXCLUDES_DIR] = new ReadonlyProvider(new RealFSProvider(excludesDir));
+		if (excludes.dir) vfsMounts[GUEST_GIT_EXCLUDES_DIR] = new ReadonlyProvider(new RealFSProvider(excludes.dir));
+		const dropExcludes = () => {
+			if (excludes.dir) fs.rmSync(excludes.dir, { recursive: true, force: true });
+		};
 
-		const created = await VM.create({
-			sessionLabel: `pi ${path.basename(realLocalCwd)}`,
-			sandbox: {
-				vmm: backend.vmm,
-				...(backend.imagePath ? { imagePath: backend.imagePath } : {}),
-				...(backend.krunRunnerPath ? { krunRunnerPath: backend.krunRunnerPath } : {}),
-				...(backend.qemuPath ? { qemuPath: backend.qemuPath } : {}),
-			},
-			rootfs: { mode: backend.rootfsMode },
-			httpHooks,
-			env: guestEnv,
-			dns: { mode: "synthetic" },
-			allowWebSockets: false,
-			vfs: { mounts: vfsMounts },
-		});
+		let created: VM;
+		let gitExcludes: string | null = null;
+		try {
+			created = await VM.create({
+				sessionLabel: `pi ${path.basename(realLocalCwd)}`,
+				sandbox: {
+					vmm: backend.vmm,
+					...(backend.imagePath ? { imagePath: backend.imagePath } : {}),
+					...(backend.krunRunnerPath ? { krunRunnerPath: backend.krunRunnerPath } : {}),
+					...(backend.qemuPath ? { qemuPath: backend.qemuPath } : {}),
+				},
+				rootfs: { mode: backend.rootfsMode },
+				httpHooks,
+				env: guestEnv,
+				dns: { mode: "synthetic" },
+				allowWebSockets: false,
+				vfs: { mounts: vfsMounts },
+			});
 
-		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"], {
-			env: guestEnv,
-		});
-		shellPath = bashProbe.stdout.trim() || "/bin/sh";
-		activeGitExcludes = null;
-		if (excludesDir) {
-			// /root is the guest's tmpfs home, so this is its global config, and the agent can still add to it.
-			const set = await created
-				.exec(["git", "config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE], { env: guestEnv })
-				.catch((error: unknown) => ({ exitCode: -1, stderr: String(error) }));
-			if (set.exitCode === 0) {
-				activeGitExcludes = `${excludes.source} -> ${GUEST_GIT_EXCLUDES_FILE}`;
-			} else {
-				ctx?.ui.notify(`pi-sandbox: could not set the guest's core.excludesFile: ${set.stderr.trim()}`, "warning");
+			const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"], {
+				env: guestEnv,
+			});
+			shellPath = bashProbe.stdout.trim() || "/bin/sh";
+			if (excludes.dir) {
+				// /root is the guest's tmpfs home, so this is its global config, and the agent can still add to it.
+				const set = await created
+					.exec(["git", "config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE], { env: guestEnv })
+					.catch((error: unknown) => ({ exitCode: -1, stderr: String(error) }));
+				gitExcludes = `${excludes.source} -> ${GUEST_GIT_EXCLUDES_FILE}`;
+				if (set.exitCode !== 0) {
+					// Still mounted and readable, so say so rather than "none".
+					gitExcludes += " (mounted, but the guest's core.excludesFile is not set)";
+					ctx?.ui.notify(`pi-sandbox: could not set the guest's core.excludesFile: ${set.stderr.trim()}`, "warning");
+				}
 			}
+		} catch (error) {
+			dropExcludes();
+			throw error;
 		}
+		if (excludesDir) fs.rmSync(excludesDir, { recursive: true, force: true });
+		excludesDir = excludes.dir;
+		activeGitExcludes = gitExcludes;
 		vm = created;
 		activeBackend = backend;
 		activeGuestEnv = guestEnv;

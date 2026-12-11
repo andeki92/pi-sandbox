@@ -165,8 +165,11 @@ DECOY_CFG_DIR="$DECOY_HOME/.config"
 SANDBOX_CFG="$DECOY_CFG_DIR/pi-sandbox"
 mkdir -p "$SANDBOX_CFG"
 # A global gitignore at git's default path, for the guest's git to honour (#4).
+# Sessions get an empty global git config of their own, so an inherited
+# GIT_CONFIG_GLOBAL can't name another file.
 mkdir -p "$DECOY_CFG_DIR/git"
 printf '*.pi-global-ignored\n' > "$DECOY_CFG_DIR/git/ignore"
+: > "$DECOY_HOME/.gitconfig"
 printf 'DECOY_SCOPED_GH_SECRET_NEVER_IN_VM\n' > "$SANDBOX_CFG/gh-token"
 chmod 600 "$SANDBOX_CFG/gh-token"
 cat > "$SANDBOX_CFG/sandbox.toml" <<EOF
@@ -202,6 +205,7 @@ EOF
 HOME="$DECOY_HOME" \
 XDG_CONFIG_HOME="$DECOY_CFG_DIR" \
 XDG_CACHE_HOME="$XDG_CACHE" \
+GIT_CONFIG_GLOBAL="$DECOY_HOME/.gitconfig" \
 PI_CODING_AGENT_DIR="$AGENT_DIR" \
 PI_USAGE_LOG_PATH="$USAGE_LOG" \
 OCI_TENANCY="DECOY_OCI_TENANCY_SECRET" \
@@ -468,7 +472,7 @@ mkdir -p "$GS_CFG"
 printf '[host_commands.rg]\npath = "/bin/echo"\n' > "$GS_CFG/sandbox.toml"
 GS_RC=0
 # Decoy home and no inherited GitHub auth: the probe never reaches the operator's real account.
-GS_OUT="$(cd "$SEARCH_WS" && HOME="$DECOY_HOME" XDG_CACHE_HOME="$XDG_CACHE" \
+GS_OUT="$(cd "$SEARCH_WS" && HOME="$DECOY_HOME" XDG_CACHE_HOME="$XDG_CACHE" GIT_CONFIG_GLOBAL="$DECOY_HOME/.gitconfig" \
   PI_SANDBOX_GH_USE_HOST_AUTH=0 PI_SANDBOX_GH_TOKEN='' \
   PI_CODING_AGENT_DIR="$TP_AGENT" PI_SANDBOX_CONFIG="$GS_CFG/sandbox.toml" PI_SANDBOX_CONFIG_DIR="$GS_CFG" \
   PI_USAGE_LOG_PATH="$WORK_TMP/usage-search.jsonl" \

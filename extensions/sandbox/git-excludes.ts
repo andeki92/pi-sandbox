@@ -6,39 +6,111 @@
 // mounted read-only at GUEST_GIT_EXCLUDES_DIR, and the guest's global git
 // config points core.excludesFile at it. The rest of the host's git config
 // stays on the host.
+//
+// The copy is a read of a host file into the guest, so the guest must never be
+// able to choose which file, and the file must never be a credential: every
+// path on the way to it is checked, symlinks resolved, and the checks hold for
+// the file descriptor the bytes are read from.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { overlappingCredentialPath } from "./mounts.ts";
+import { CREDENTIAL_PATHS, isInsideHostPath } from "./mounts.ts";
 
 export const GUEST_GIT_EXCLUDES_DIR = "/tmp/pi-sandbox-git";
 export const GUEST_GIT_EXCLUDES_FILE = `${GUEST_GIT_EXCLUDES_DIR}/ignore`;
 const MAX_BYTES = 1024 * 1024;
+const MAX_SYMLINK_HOPS = 40;
+
+export interface ExcludesSource {
+	/** The host file git reads its global excludes from. */
+	file: string;
+	/** The config file that set core.excludesFile; absent for git's default path. */
+	origin?: string;
+}
 
 /**
- * Where the host's git reads its global excludes: core.excludesFile from the
- * global config (includes followed, ~ expanded), else git's default,
- * $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore. Never repository config,
- * so the workspace can't choose which host file is copied.
+ * Where the host's git reads its global excludes for the project: core.excludesFile
+ * from the global config (includes followed, includeIf evaluated for the project,
+ * ~ expanded), else git's default, $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore.
+ * Never repository config, so the repository can't choose which host file is copied.
  */
-export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDir?: string): ExcludesSource | undefined {
 	const home = env.HOME || os.homedir();
-	let configured = "";
+	let out = "";
 	try {
-		configured = execFileSync("git", ["config", "--global", "--includes", "--type=path", "--get", "core.excludesFile"], {
-			cwd: home,
-			env,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-			timeout: 2000,
-		}).trim();
+		out = execFileSync(
+			"git",
+			["config", "--global", "--includes", "--show-origin", "--null", "--type=path", "--get", "core.excludesFile"],
+			{
+				cwd: projectDir && fs.existsSync(projectDir) ? projectDir : home,
+				env,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+				timeout: 2000,
+			},
+		);
 	} catch {
 		// Unset (exit 1), or no git on the host: git's default below.
 	}
-	if (configured) return path.isAbsolute(configured) ? configured : undefined;
+	if (out) {
+		const [origin = "", value = ""] = out.split("\0");
+		if (!value || !path.isAbsolute(value)) return undefined;
+		return { file: value, origin: path.resolve(home, origin.replace(/^file:/, "")) };
+	}
 	const xdg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
-	return path.join(xdg, "git", "ignore");
+	return { file: path.join(xdg, "git", "ignore") };
+}
+
+function realOrSelf(p: string): string {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return p;
+	}
+}
+
+/** A directory as written and as resolved, so a symlinked root still matches. */
+function bothForms(dirs: readonly string[]): string[] {
+	return [...new Set(dirs.flatMap((d) => [path.resolve(d), realOrSelf(path.resolve(d))]))];
+}
+
+/**
+ * Every path the file is reached through: each symlink hop as written and with
+ * its parent resolved, so a hop through a credential directory, or a directory
+ * symlink into one, is seen even when the chain ends somewhere else.
+ */
+function pathsTo(file: string): string[] {
+	const seen: string[] = [];
+	let current = path.resolve(file);
+	for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop++) {
+		seen.push(current);
+		let viaParent: string;
+		try {
+			viaParent = path.join(fs.realpathSync(path.dirname(current)), path.basename(current));
+		} catch {
+			break;
+		}
+		seen.push(viaParent);
+		let target: string;
+		try {
+			if (!fs.lstatSync(viaParent).isSymbolicLink()) break;
+			target = fs.readlinkSync(viaParent);
+		} catch {
+			break;
+		}
+		current = path.resolve(path.dirname(viaParent), target);
+	}
+	return seen;
+}
+
+const insideAny = (roots: readonly string[], p: string) => roots.find((root) => isInsideHostPath(root, p));
+
+export interface StageOptions {
+	/** The host project directory mounted as the guest workspace. */
+	projectDir?: string;
+	/** More credential locations than CREDENTIAL_PATHS: pi-sandbox's own token file and config dir. */
+	credentialPaths?: readonly string[];
 }
 
 export interface StagedExcludes {
@@ -52,30 +124,73 @@ export interface StagedExcludes {
 
 /**
  * Copies the host's global gitignore into a fresh directory for the guest. No
- * file is no copy and no warning; a file that is not a small regular file, or
- * that is in or reached through a credential path, is refused with a warning.
+ * file is no copy and no warning. Refused with a warning, and never thrown: a
+ * file in or reached through a credential path; a file chosen by config inside
+ * the project, or reached through the project but lying outside it (the guest
+ * can write there); anything not a small regular file the host can read.
  */
-export function stageHostExcludes(env: NodeJS.ProcessEnv = process.env): StagedExcludes {
-	const source = hostExcludesPath(env);
-	if (!source) return {};
+export function stageHostExcludes(env: NodeJS.ProcessEnv = process.env, options: StageOptions = {}): StagedExcludes {
+	const found = hostExcludesPath(env, options.projectDir);
+	if (!found) return {};
+	const source = found.file;
+	const refuse = (why: string): StagedExcludes => ({ warning: `global gitignore ${source} not given to the guest: ${why}` });
+
 	let real: string;
 	try {
 		real = fs.realpathSync(source);
-	} catch {
-		return {};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		return refuse(`could not read it (${(error as Error).message})`);
 	}
-	const home = path.resolve(env.HOME || os.homedir());
-	const realHome = fs.existsSync(home) ? fs.realpathSync(home) : home;
-	const cred = overlappingCredentialPath(path.resolve(source), home) ?? overlappingCredentialPath(real, realHome);
-	if (cred) {
-		return { warning: `global gitignore ${source} not given to the guest: it is in the credential path ${cred}` };
+
+	const home = env.HOME || os.homedir();
+	const credentialRoots = bothForms([
+		...CREDENTIAL_PATHS.map((p) => path.join(home, p)),
+		...CREDENTIAL_PATHS.map((p) => path.join(realOrSelf(home), p)),
+		...(options.credentialPaths ?? []),
+	]);
+	const hops = [...pathsTo(source), real];
+	for (const hop of hops) {
+		const cred = insideAny(credentialRoots, hop);
+		if (cred) return refuse(`it is in or reached through the credential path ${cred}`);
 	}
-	const stat = fs.statSync(real);
-	if (!stat.isFile()) return { warning: `global gitignore ${source} not given to the guest: not a regular file` };
-	if (stat.size > MAX_BYTES) {
-		return { warning: `global gitignore ${source} not given to the guest: larger than ${MAX_BYTES} bytes` };
+
+	if (options.projectDir) {
+		const projectRoots = bothForms([options.projectDir]);
+		if (found.origin && insideAny(projectRoots, realOrSelf(found.origin))) {
+			return refuse(`core.excludesFile is set inside the project, in ${found.origin}`);
+		}
+		if (hops.some((hop) => insideAny(projectRoots, hop)) && !insideAny(projectRoots, real)) {
+			return refuse("it leads out of the project through a path the guest can write");
+		}
 	}
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-git-"));
-	fs.writeFileSync(path.join(dir, "ignore"), fs.readFileSync(real), { mode: 0o444 });
+
+	// Checked and read on one descriptor, so the file can't be swapped in between.
+	let bytes: Buffer;
+	let fd: number | undefined;
+	try {
+		const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+		fd = fs.openSync(real, flags);
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) return refuse("not a regular file");
+		if (stat.size > MAX_BYTES) return refuse(`larger than ${MAX_BYTES} bytes`);
+		const buffer = Buffer.alloc(MAX_BYTES + 1);
+		const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+		if (n > MAX_BYTES) return refuse(`larger than ${MAX_BYTES} bytes`);
+		bytes = buffer.subarray(0, n);
+	} catch (error) {
+		return refuse(`could not read it (${(error as Error).message})`);
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+
+	let dir: string | undefined;
+	try {
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-git-"));
+		fs.writeFileSync(path.join(dir, "ignore"), bytes, { mode: 0o444 });
+	} catch (error) {
+		if (dir) fs.rmSync(dir, { recursive: true, force: true });
+		return refuse(`could not copy it (${(error as Error).message})`);
+	}
 	return { dir, source };
 }
