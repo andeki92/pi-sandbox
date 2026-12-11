@@ -57,7 +57,7 @@ export const CREDENTIAL_PATHS: readonly string[] = [
 ];
 
 /** The first credential path the directory overlaps, in either direction. */
-function overlappingCredentialPath(dir: string, home: string): string | undefined {
+export function overlappingCredentialPath(dir: string, home: string): string | undefined {
 	return CREDENTIAL_PATHS.map((p) => path.join(home, p)).find(
 		(cred) => isInsideHostPath(dir, cred) || isInsideHostPath(cred, dir),
 	);

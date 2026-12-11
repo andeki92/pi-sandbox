@@ -164,6 +164,9 @@ RPC_RESULTS="$WORK_TMP/rpc-results.json"
 DECOY_CFG_DIR="$DECOY_HOME/.config"
 SANDBOX_CFG="$DECOY_CFG_DIR/pi-sandbox"
 mkdir -p "$SANDBOX_CFG"
+# A global gitignore at git's default path, for the guest's git to honour (#4).
+mkdir -p "$DECOY_CFG_DIR/git"
+printf '*.pi-global-ignored\n' > "$DECOY_CFG_DIR/git/ignore"
 printf 'DECOY_SCOPED_GH_SECRET_NEVER_IN_VM\n' > "$SANDBOX_CFG/gh-token"
 chmod 600 "$SANDBOX_CFG/gh-token"
 cat > "$SANDBOX_CFG/sandbox.toml" <<EOF
@@ -318,6 +321,10 @@ try {
   checks.protReadConfig = await send({ type: "bash", command: "cat .git/config" });
   checks.normalWrite = await send({ type: "bash", command: "echo ok > notes.txt && cat notes.txt" });
   checks.gitCommit = await send({ type: "bash", command: "git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m from-sandbox 2>&1 && git log --oneline -1" });
+  // The host's global gitignore reaches the guest's git, read-only (#4).
+  checks.globalIgnore = await send({ type: "bash", command: "touch probe.pi-global-ignored && git check-ignore -v probe.pi-global-ignored 2>&1" });
+  checks.globalIgnoreStatus = await send({ type: "bash", command: "git status --porcelain --untracked-files=all 2>&1" });
+  checks.globalIgnoreReadOnly = await send({ type: "bash", command: "echo '!*' >> /tmp/pi-sandbox-git/ignore 2>&1" });
   // Destructive, so last: try to swap .git for a copy (or a gitdir pointer) with other hooks.
   checks.protSwapGit = await send({
     type: "bash",
@@ -396,6 +403,9 @@ assertCheck("a symlink into .git/hooks doesn't bypass the protection", hostFile(
 assertCheck("protected files stay readable", rc("protReadConfig") === 0 && out("protReadConfig").includes("[core]"), out("protReadConfig"));
 assertCheck("ordinary workspace writes still reach the host", rc("normalWrite") === 0 && hostFile("notes.txt") === "ok\n", out("normalWrite"));
 assertCheck("git commit works inside the VM", rc("gitCommit") === 0 && out("gitCommit").includes("from-sandbox"), out("gitCommit"));
+assertCheck("a path the host's global gitignore ignores is ignored by the guest's git", rc("globalIgnore") === 0 && out("globalIgnore").includes("/tmp/pi-sandbox-git/ignore:1:*.pi-global-ignored"), out("globalIgnore"));
+assertCheck("git status in the guest leaves out globally ignored files", rc("globalIgnoreStatus") === 0 && !out("globalIgnoreStatus").includes("pi-global-ignored"), out("globalIgnoreStatus"));
+assertCheck("the guest's copy of the global gitignore is read-only", rc("globalIgnoreReadOnly") !== 0, out("globalIgnoreReadOnly"));
 assertCheck(
   ".git can't be swapped for a copy or a gitdir pointer (hooks and config stay the host's)",
   rc("protSwapGit") !== 0 && fs.statSync(path.join(workspace, ".git")).isDirectory() && (hostFile(".git/config") ?? "").includes("[core]") && !(hostFile(".git/config") ?? "").includes("evil"),

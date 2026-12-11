@@ -48,6 +48,7 @@ import {
 	resolveHostGitIdentity,
 } from "./policy.ts";
 import { GUEST_BIN_DIR, handleBridgeRequest, isBridgeRequest, loadHostCommands, writeGuestShims } from "./bridge.ts";
+import { GUEST_GIT_EXCLUDES_DIR, GUEST_GIT_EXCLUDES_FILE, stageHostExcludes } from "./git-excludes.ts";
 import { protectWorkspace } from "./protect.ts";
 import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
@@ -132,6 +133,8 @@ export default function (pi: ExtensionAPI) {
 	let activeSkillMounts: ReadOnlyHostMount[] = [];
 	let activeHostCommands: string[] = [];
 	let shimDir: string | undefined;
+	let excludesDir: string | undefined;
+	let activeGitExcludes: string | null = null;
 	// Deny every host tool until the config has loaded.
 	let activeToolPolicy: ToolPolicy = { allow: [], ask: [], deny: [] };
 
@@ -240,6 +243,11 @@ export default function (pi: ExtensionAPI) {
 			vfsMounts[mount.guestDir] = new ReadonlyProvider(new RealFSProvider(mount.realHostDir));
 		}
 		if (shimDir) vfsMounts[GUEST_BIN_DIR] = new ReadonlyProvider(new RealFSProvider(shimDir));
+		// The host's global gitignore, read-only; the rest of its git config stays on the host.
+		const excludes = stageHostExcludes(process.env);
+		if (excludes.warning) ctx?.ui.notify(`pi-sandbox: ${excludes.warning}`, "warning");
+		excludesDir = excludes.dir;
+		if (excludesDir) vfsMounts[GUEST_GIT_EXCLUDES_DIR] = new ReadonlyProvider(new RealFSProvider(excludesDir));
 
 		const created = await VM.create({
 			sessionLabel: `pi ${path.basename(realLocalCwd)}`,
@@ -261,6 +269,18 @@ export default function (pi: ExtensionAPI) {
 			env: guestEnv,
 		});
 		shellPath = bashProbe.stdout.trim() || "/bin/sh";
+		activeGitExcludes = null;
+		if (excludesDir) {
+			// /root is the guest's tmpfs home, so this is its global config, and the agent can still add to it.
+			const set = await created
+				.exec(["git", "config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE], { env: guestEnv })
+				.catch((error: unknown) => ({ exitCode: -1, stderr: String(error) }));
+			if (set.exitCode === 0) {
+				activeGitExcludes = `${excludes.source} -> ${GUEST_GIT_EXCLUDES_FILE}`;
+			} else {
+				ctx?.ui.notify(`pi-sandbox: could not set the guest's core.excludesFile: ${set.stderr.trim()}`, "warning");
+			}
+		}
 		vm = created;
 		activeBackend = backend;
 		activeGuestEnv = guestEnv;
@@ -303,6 +323,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		if (shimDir) fs.rmSync(shimDir, { recursive: true, force: true });
 		shimDir = undefined;
+		if (excludesDir) fs.rmSync(excludesDir, { recursive: true, force: true });
+		excludesDir = undefined;
 		const activeVm = vm;
 		vm = undefined;
 		vmStarting = undefined;
@@ -379,6 +401,7 @@ export default function (pi: ExtensionAPI) {
 					`Backend: ${activeBackend?.vmm ?? "unknown"} (rootfs: ${activeBackend?.rootfsMode ?? "unknown"})`,
 					`Workspace mount: ${realLocalCwd} -> ${activeBackend?.guestWorkspace ?? "/workspace"}`,
 					`Trusted skill mounts (ro): ${activeSkillMounts.length}`,
+					`Global gitignore (ro): ${activeGitExcludes ?? "none"}`,
 					`Guest shell: ${shellPath}`,
 					`GitHub auth (host-substituted placeholder): ${activeGhAuthSource ?? "none (configure [github] in ~/.config/pi-sandbox/sandbox.toml or sandbox.local.toml)"}`,
 					`GitHub repo allowlist: ${activeAllowedRepos.length > 0 ? activeAllowedRepos.join(", ") : "(empty — all GitHub repository access denied)"}`,
