@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { GUEST_GIT_EXCLUDES_FILE, hostExcludesPath, stageHostExcludes } from "./git-excludes.ts";
+import { GUEST_BIN_DIR } from "./bridge.ts";
+import { GUEST_GIT_EXCLUDES_FILE, guestGitConfigArgv, hostExcludesPath, stageHostExcludes } from "./git-excludes.ts";
 
 /** A throwaway HOME with its own global git config and a project; the real ones are never read. */
 function withHome(fn) {
@@ -187,3 +188,63 @@ test("a global gitignore that isn't a small, readable regular file is refused, n
 			refused(stage(), /could not read/);
 		}
 	}));
+
+test("git's own XDG credential store is refused, directly or through a symlink, but git/ignore beside it is not", () =>
+	withHome(({ home, outside, gitconfig, env, stage }) => {
+		for (const xdg of [undefined, path.join(outside, "xdg")]) {
+			const e = xdg ? { ...env, XDG_CONFIG_HOME: xdg } : env;
+			const gitDir = path.join(xdg ?? path.join(home, ".config"), "git");
+			put(path.join(gitDir, "credentials"), "https://user:SECRET@github.com\n");
+			fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${gitDir}/credentials\n`);
+			refused(stage({}, e), /credential/);
+			fs.writeFileSync(gitconfig, "");
+			link(path.join(gitDir, "credentials"), path.join(home, "creds-alias"));
+			fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${home}/creds-alias\n`);
+			refused(stage({}, e), /credential/);
+			fs.rmSync(path.join(home, "creds-alias"));
+			fs.writeFileSync(gitconfig, "");
+			put(path.join(gitDir, "ignore"), "*.x\n");
+			assert.ok(stage({}, e).dir, `${gitDir}/ignore stays eligible`);
+			fs.rmSync(gitDir, { recursive: true, force: true });
+		}
+	}));
+
+test("a relative core.excludesFile is resolved in the project, as git does", () =>
+	withHome(({ project, gitconfig, env, stage }) => {
+		put(path.join(project, "tools", "ignore"), "*.probe\n");
+		fs.writeFileSync(gitconfig, "[core]\n\texcludesFile = tools/ignore\n");
+		assert.equal(hostExcludesPath(env, project)?.file, path.join(project, "tools", "ignore"));
+		assert.equal(hostExcludesPath(env), undefined, "no project, nothing to resolve against");
+		assert.equal(fs.readFileSync(path.join(stage().dir, "ignore"), "utf8"), "*.probe\n");
+	}));
+
+test("a directory swapped for a symlink between the checks and the open is caught", () =>
+	withHome(({ home, project, gitconfig, stage }) => {
+		put(path.join(home, ".aws", "credentials"), "AWS_SECRET\n");
+		put(path.join(project, "rules", "credentials"), "*.ok\n");
+		fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${project}/rules/credentials\n`);
+		const openSync = fs.openSync;
+		let swapped = false;
+		fs.openSync = (p, ...rest) => {
+			if (!swapped && String(p).endsWith(path.join("rules", "credentials"))) {
+				swapped = true;
+				fs.renameSync(path.join(project, "rules"), path.join(project, "rules-away"));
+				fs.symlinkSync(path.join(home, ".aws"), path.join(project, "rules"));
+			}
+			return openSync(p, ...rest);
+		};
+		try {
+			const r = stage();
+			assert.ok(swapped, "the swap ran");
+			refused(r, /credential|changed/);
+		} finally {
+			fs.openSync = openSync;
+		}
+	}));
+
+test("the guest's git is set by absolute path, never through a host-command shim", () => {
+	const argv = guestGitConfigArgv();
+	assert.equal(argv[0], "/usr/bin/git");
+	assert.ok(!argv[0].startsWith(`${GUEST_BIN_DIR}/`));
+	assert.deepEqual(argv.slice(1), ["config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE]);
+});

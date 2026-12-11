@@ -50,7 +50,7 @@ import {
 	sandboxConfigDir,
 } from "./policy.ts";
 import { GUEST_BIN_DIR, handleBridgeRequest, isBridgeRequest, loadHostCommands, writeGuestShims } from "./bridge.ts";
-import { GUEST_GIT_EXCLUDES_DIR, GUEST_GIT_EXCLUDES_FILE, stageHostExcludes } from "./git-excludes.ts";
+import { GUEST_GIT_EXCLUDES_DIR, GUEST_GIT_EXCLUDES_FILE, guestGitConfigArgv, stageHostExcludes } from "./git-excludes.ts";
 import { protectWorkspace } from "./protect.ts";
 import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
@@ -287,7 +287,7 @@ export default function (pi: ExtensionAPI) {
 			if (excludes.dir) {
 				// /root is the guest's tmpfs home, so this is its global config, and the agent can still add to it.
 				const set = await created
-					.exec(["git", "config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE], { env: guestEnv })
+					.exec(guestGitConfigArgv(), { env: guestEnv })
 					.catch((error: unknown) => ({ exitCode: -1, stderr: String(error) }));
 				gitExcludes = `${excludes.source} -> ${GUEST_GIT_EXCLUDES_FILE}`;
 				if (set.exitCode !== 0) {
@@ -343,23 +343,31 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
-		if (shimDir) fs.rmSync(shimDir, { recursive: true, force: true });
-		shimDir = undefined;
-		if (excludesDir) fs.rmSync(excludesDir, { recursive: true, force: true });
-		excludesDir = undefined;
 		const activeVm = vm;
 		vm = undefined;
 		vmStarting = undefined;
-		if (!activeVm) return;
-		if (ctx.hasUI) {
-			ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("muted", "Sandbox: stopping"));
-		}
 		try {
-			await activeVm.close();
-		} finally {
+			if (!activeVm) return;
 			if (ctx.hasUI) {
-				ctx.ui.setStatus("gondolin", undefined);
+				ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("muted", "Sandbox: stopping"));
 			}
+			try {
+				await activeVm.close();
+			} finally {
+				if (ctx.hasUI) {
+					ctx.ui.setStatus("gondolin", undefined);
+				}
+			}
+		} finally {
+			// After the VM is down, and never in its way: what's left behind is only a temp dir.
+			for (const dir of [shimDir, excludesDir]) {
+				if (!dir) continue;
+				try {
+					fs.rmSync(dir, { recursive: true, force: true });
+				} catch {}
+			}
+			shimDir = undefined;
+			excludesDir = undefined;
 		}
 	});
 

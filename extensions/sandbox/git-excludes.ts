@@ -20,6 +20,14 @@ import { CREDENTIAL_PATHS, isInsideHostPath } from "./mounts.ts";
 export const GUEST_GIT_EXCLUDES_DIR = "/tmp/pi-sandbox-git";
 export const GUEST_GIT_EXCLUDES_FILE = `${GUEST_GIT_EXCLUDES_DIR}/ignore`;
 const MAX_BYTES = 1024 * 1024;
+
+/**
+ * The guest command that points its git at the copy. By absolute path: a
+ * [host_commands.git] shim sits ahead of /usr/bin on the guest PATH.
+ */
+export function guestGitConfigArgv(): string[] {
+	return ["/usr/bin/git", "config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE];
+}
 const MAX_SYMLINK_HOPS = 40;
 
 export interface ExcludesSource {
@@ -32,8 +40,9 @@ export interface ExcludesSource {
 /**
  * Where the host's git reads its global excludes for the project: core.excludesFile
  * from the global config (includes followed, includeIf evaluated for the project,
- * ~ expanded), else git's default, $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore.
- * Never repository config, so the repository can't choose which host file is copied.
+ * ~ expanded; a relative path is the project's, as git reads it there), else git's
+ * default, $XDG_CONFIG_HOME/git/ignore or ~/.config/git/ignore. Never repository
+ * config, so the repository can't choose which host file is copied.
  */
 export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDir?: string): ExcludesSource | undefined {
 	const home = env.HOME || os.homedir();
@@ -55,8 +64,10 @@ export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDi
 	}
 	if (out) {
 		const [origin = "", value = ""] = out.split("\0");
-		if (!value || !path.isAbsolute(value)) return undefined;
-		return { file: value, origin: path.resolve(home, origin.replace(/^file:/, "")) };
+		if (!value) return undefined;
+		const file = path.isAbsolute(value) ? value : projectDir ? path.resolve(projectDir, value) : undefined;
+		if (!file) return undefined;
+		return { file, origin: path.resolve(home, origin.replace(/^file:/, "")) };
 	}
 	const xdg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
 	return { file: path.join(xdg, "git", "ignore") };
@@ -135,6 +146,36 @@ export function stageHostExcludes(env: NodeJS.ProcessEnv = process.env, options:
 	const source = found.file;
 	const refuse = (why: string): StagedExcludes => ({ warning: `global gitignore ${source} not given to the guest: ${why}` });
 
+	const home = env.HOME || os.homedir();
+	const xdg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
+	const credentialRoots = bothForms([
+		...CREDENTIAL_PATHS.map((p) => path.join(home, p)),
+		...CREDENTIAL_PATHS.map((p) => path.join(realOrSelf(home), p)),
+		// git's credential-store file beside git/ignore; the file alone, so git/ignore stays eligible.
+		path.join(xdg, "git", "credentials"),
+		path.join(home, ".config", "git", "credentials"),
+		...(options.credentialPaths ?? []),
+	]);
+	const projectRoots = options.projectDir ? bothForms([options.projectDir]) : [];
+
+	/** Why the file, reached from source and resolved to real, may not be copied. */
+	const unsafe = (real: string): string | undefined => {
+		const hops = [...pathsTo(source), real];
+		for (const hop of hops) {
+			const cred = insideAny(credentialRoots, hop);
+			if (cred) return `it is in or reached through the credential path ${cred}`;
+		}
+		if (projectRoots.length > 0) {
+			if (found.origin && insideAny(projectRoots, realOrSelf(found.origin))) {
+				return `core.excludesFile is set inside the project, in ${found.origin}`;
+			}
+			if (hops.some((hop) => insideAny(projectRoots, hop)) && !insideAny(projectRoots, real)) {
+				return "it leads out of the project through a path the guest can write";
+			}
+		}
+		return undefined;
+	};
+
 	let real: string;
 	try {
 		real = fs.realpathSync(source);
@@ -142,36 +183,23 @@ export function stageHostExcludes(env: NodeJS.ProcessEnv = process.env, options:
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
 		return refuse(`could not read it (${(error as Error).message})`);
 	}
+	const before = unsafe(real);
+	if (before) return refuse(before);
 
-	const home = env.HOME || os.homedir();
-	const credentialRoots = bothForms([
-		...CREDENTIAL_PATHS.map((p) => path.join(home, p)),
-		...CREDENTIAL_PATHS.map((p) => path.join(realOrSelf(home), p)),
-		...(options.credentialPaths ?? []),
-	]);
-	const hops = [...pathsTo(source), real];
-	for (const hop of hops) {
-		const cred = insideAny(credentialRoots, hop);
-		if (cred) return refuse(`it is in or reached through the credential path ${cred}`);
-	}
-
-	if (options.projectDir) {
-		const projectRoots = bothForms([options.projectDir]);
-		if (found.origin && insideAny(projectRoots, realOrSelf(found.origin))) {
-			return refuse(`core.excludesFile is set inside the project, in ${found.origin}`);
-		}
-		if (hops.some((hop) => insideAny(projectRoots, hop)) && !insideAny(projectRoots, real)) {
-			return refuse("it leads out of the project through a path the guest can write");
-		}
-	}
-
-	// Checked and read on one descriptor, so the file can't be swapped in between.
+	// Read from one descriptor, then check again that the path still leads to that
+	// very file and is still allowed: a guest sharing the project could swap a
+	// directory on the way between the checks above and the open.
 	let bytes: Buffer;
 	let fd: number | undefined;
 	try {
 		const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 		fd = fs.openSync(real, flags);
 		const stat = fs.fstatSync(fd);
+		const after = fs.realpathSync(source);
+		const now = fs.statSync(after);
+		if (now.dev !== stat.dev || now.ino !== stat.ino) return refuse("it changed while it was read");
+		const changed = unsafe(after);
+		if (changed) return refuse(changed);
 		if (!stat.isFile()) return refuse("not a regular file");
 		if (stat.size > MAX_BYTES) return refuse(`larger than ${MAX_BYTES} bytes`);
 		const buffer = Buffer.alloc(MAX_BYTES + 1);
