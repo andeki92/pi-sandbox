@@ -39,7 +39,6 @@ import {
 	buildGuestEnv,
 	buildTrustedSkillMounts,
 	evaluateGitHubRepoAccess,
-	expandHomePath,
 	GITHUB_SECRET_HOSTS,
 	loadEgressPolicy,
 	loadSandboxConfig,
@@ -47,10 +46,15 @@ import {
 	resolveBackendConfig,
 	resolveGitHubAuth,
 	resolveHostGitIdentity,
-	sandboxConfigDir,
 } from "./policy.ts";
 import { GUEST_BIN_DIR, handleBridgeRequest, isBridgeRequest, loadHostCommands, writeGuestShims } from "./bridge.ts";
-import { GUEST_GIT_EXCLUDES_DIR, GUEST_GIT_EXCLUDES_FILE, guestGitConfigArgv, stageHostExcludes } from "./git-excludes.ts";
+import {
+	GUEST_GIT_EXCLUDES_DIR,
+	GUEST_GIT_EXCLUDES_FILE,
+	guestGitConfigArgv,
+	hostCredentialPaths,
+	stageHostExcludes,
+} from "./git-excludes.ts";
 import { protectWorkspace } from "./protect.ts";
 import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
@@ -249,11 +253,7 @@ export default function (pi: ExtensionAPI) {
 		// This start owns the copy until the VM is up, and removes it if the start fails.
 		const excludes = stageHostExcludes(process.env, {
 			projectDir: realLocalCwd,
-			credentialPaths: [
-				sandboxConfigDir(process.env),
-				...(sandboxConfig.github.tokenFile ? [expandHomePath(sandboxConfig.github.tokenFile)] : []),
-				...(process.env.GH_CONFIG_DIR ? [path.resolve(process.env.GH_CONFIG_DIR)] : []),
-			],
+			credentialPaths: hostCredentialPaths(process.env, sandboxConfig.github),
 		});
 		if (excludes.warning) ctx?.ui.notify(`pi-sandbox: ${excludes.warning}`, "warning");
 		if (excludes.dir) vfsMounts[GUEST_GIT_EXCLUDES_DIR] = new ReadonlyProvider(new RealFSProvider(excludes.dir));

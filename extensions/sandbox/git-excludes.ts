@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { expandHomePath, sandboxConfigDir } from "./config.ts";
 import { CREDENTIAL_PATHS, isInsideHostPath } from "./mounts.ts";
 
 export const GUEST_GIT_EXCLUDES_DIR = "/tmp/pi-sandbox-git";
@@ -25,22 +26,39 @@ const MAX_BYTES = 1024 * 1024;
  * The guest command that points its git at the copy. By absolute path: a
  * [host_commands.git] shim sits ahead of /usr/bin on the guest PATH.
  */
+/**
+ * pi-sandbox's own credential locations, wherever they are: its config dir, the
+ * token file auth reads (token_file, else gh-token in the config dir), and gh's
+ * relocated config dir. Each is resolved when checked, so a symlinked token
+ * file protects its target.
+ */
+export function hostCredentialPaths(env: NodeJS.ProcessEnv, github: { tokenFile?: string }): string[] {
+	const configDir = sandboxConfigDir(env);
+	return [
+		configDir,
+		github.tokenFile ? expandHomePath(github.tokenFile, env.HOME || os.homedir()) : path.join(configDir, "gh-token"),
+		...(env.GH_CONFIG_DIR ? [path.resolve(env.GH_CONFIG_DIR)] : []),
+	];
+}
+
 export function guestGitConfigArgv(): string[] {
 	return ["/usr/bin/git", "config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE];
 }
 const MAX_SYMLINK_HOPS = 40;
+/** Room for any real global config; past it, listing fails and the copy is refused. */
+const GIT_OUTPUT_MAX = 64 * 1024 * 1024;
 
 export interface ExcludesSource {
 	/** The host file git reads its global excludes from. */
 	file: string;
 	/** The config file that set core.excludesFile; absent for git's default path. */
 	origin?: string;
-	/** Every config file the global config is read from, includes and include targets too. */
-	configFiles?: string[];
+	/** Every config file the global config is read from, includes and include targets too; null when they couldn't be listed. */
+	configFiles?: string[] | null;
 }
 
-/** The files global config is read from: each entry's origin, and every include target. */
-function globalConfigFiles(env: NodeJS.ProcessEnv, cwd: string): string[] {
+/** The files global config is read from: each entry's origin, and every include target; null if git can't list them. */
+function globalConfigFiles(env: NodeJS.ProcessEnv, cwd: string): string[] | null {
 	let out = "";
 	try {
 		out = execFileSync("git", ["config", "--global", "--includes", "--show-origin", "--null", "--list"], {
@@ -49,9 +67,10 @@ function globalConfigFiles(env: NodeJS.ProcessEnv, cwd: string): string[] {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
 			timeout: 2000,
+			maxBuffer: GIT_OUTPUT_MAX,
 		});
 	} catch {
-		return [];
+		return null;
 	}
 	const files = new Set<string>();
 	const fields = out.split("\0");
@@ -93,6 +112,7 @@ export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDi
 				encoding: "utf8",
 				stdio: ["ignore", "pipe", "ignore"],
 				timeout: 2000,
+				maxBuffer: GIT_OUTPUT_MAX,
 			},
 		);
 	} catch {
@@ -214,7 +234,8 @@ function stage(env: NodeJS.ProcessEnv, options: StageOptions): StagedExcludes {
 			if (found.origin && insideAny(projectRoots, realOrSelf(found.origin))) {
 				return `core.excludesFile is set inside the project, in ${found.origin}`;
 			}
-			// An include on the way could steer which file outside sets it.
+			// An include on the way could steer which file outside sets it; unlisted is unchecked, so refused.
+			if (found.origin && found.configFiles === null) return "could not list the global git config to check its includes";
 			const steering = (found.configFiles ?? []).find((f) => insideAny(projectRoots, f) || insideAny(projectRoots, realOrSelf(f)));
 			if (steering) return `the global git config reads ${steering}, inside the project`;
 			if (hops.some((hop) => insideAny(projectRoots, hop)) && !insideAny(projectRoots, real)) {

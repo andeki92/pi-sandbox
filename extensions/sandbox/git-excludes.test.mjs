@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { GUEST_BIN_DIR } from "./bridge.ts";
 import { isInsideHostPath } from "./mounts.ts";
-import { GUEST_GIT_EXCLUDES_FILE, guestGitConfigArgv, hostExcludesPath, stageHostExcludes } from "./git-excludes.ts";
+import { GUEST_GIT_EXCLUDES_FILE, guestGitConfigArgv, hostCredentialPaths, hostExcludesPath, stageHostExcludes } from "./git-excludes.ts";
 
 /** A throwaway HOME with its own global git config and a project; the real ones are never read. */
 function withHome(fn) {
@@ -311,4 +311,34 @@ test("a hard-linked global gitignore is refused: its other names can't be checke
 		fs.linkSync(path.join(outside, "tokens", "gh"), path.join(home, "ignores"));
 		fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${home}/ignores\n`);
 		refused(stage({ credentialPaths: [path.join(outside, "tokens", "gh")] }), /hard link/);
+	}));
+
+test("a huge value in a project include can't hide the include chain", () =>
+	withHome(({ home, project, gitconfig, stage }) => {
+		put(path.join(home, "notes.txt"), "private\n");
+		put(path.join(home, "other.gitconfig"), `[core]\n\texcludesFile = ${home}/notes.txt\n`);
+		put(path.join(project, "mid.gitconfig"), `[x]\n\tpad = ${"a".repeat(1_100_000)}\n[include]\n\tpath = ${home}/other.gitconfig\n`);
+		fs.writeFileSync(gitconfig, `[include]\n\tpath = ${project}/mid.gitconfig\n`);
+		refused(stage(), /inside the project|could not list/);
+	}));
+
+test("pi-sandbox's credential paths include the token file auth reads, by default too", () =>
+	withHome(({ home, outside, env }) => {
+		const cfgDir = path.join(outside, "pi-cfg");
+		assert.deepEqual(hostCredentialPaths({ ...env, PI_SANDBOX_CONFIG_DIR: cfgDir }, {}), [cfgDir, path.join(cfgDir, "gh-token")]);
+		assert.deepEqual(hostCredentialPaths({ ...env, PI_SANDBOX_CONFIG_DIR: cfgDir, GH_CONFIG_DIR: "/gh" }, { tokenFile: "~/tok" }), [
+			cfgDir,
+			path.join(home, "tok"),
+			"/gh",
+		]);
+	}));
+
+test("a default token file that is a symlink protects its target", () =>
+	withHome(({ outside, gitconfig, env, stage }) => {
+		const cfgDir = path.join(outside, "pi-cfg");
+		put(path.join(outside, "vault", "gh"), "ghp_SECRET\n");
+		link(path.join(outside, "vault", "gh"), path.join(cfgDir, "gh-token"));
+		fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${outside}/vault/gh\n`);
+		const e = { ...env, PI_SANDBOX_CONFIG_DIR: cfgDir };
+		refused(stage({ credentialPaths: hostCredentialPaths(e, {}) }, e), /credential/);
 	}));
