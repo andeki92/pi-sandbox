@@ -46,13 +46,15 @@ export interface ExcludesSource {
  */
 export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDir?: string): ExcludesSource | undefined {
 	const home = env.HOME || os.homedir();
+	// git reports a relative origin (a relative GIT_CONFIG_GLOBAL, say) against the directory it runs in.
+	const cwd = projectDir && fs.existsSync(projectDir) ? projectDir : home;
 	let out = "";
 	try {
 		out = execFileSync(
 			"git",
 			["config", "--global", "--includes", "--show-origin", "--null", "--type=path", "--get", "core.excludesFile"],
 			{
-				cwd: projectDir && fs.existsSync(projectDir) ? projectDir : home,
+				cwd,
 				env,
 				encoding: "utf8",
 				stdio: ["ignore", "pipe", "ignore"],
@@ -67,7 +69,7 @@ export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDi
 		if (!value) return undefined;
 		const file = path.isAbsolute(value) ? value : projectDir ? path.resolve(projectDir, value) : undefined;
 		if (!file) return undefined;
-		return { file, origin: path.resolve(home, origin.replace(/^file:/, "")) };
+		return { file, origin: path.resolve(cwd, origin.replace(/^file:/, "")) };
 	}
 	const xdg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
 	return { file: path.join(xdg, "git", "ignore") };
@@ -141,6 +143,15 @@ export interface StagedExcludes {
  * can write there); anything not a small regular file the host can read.
  */
 export function stageHostExcludes(env: NodeJS.ProcessEnv = process.env, options: StageOptions = {}): StagedExcludes {
+	// The copy is optional: nothing here may stop a sandbox that could otherwise start.
+	try {
+		return stage(env, options);
+	} catch (error) {
+		return { warning: `global gitignore not given to the guest: ${(error as Error).message}` };
+	}
+}
+
+function stage(env: NodeJS.ProcessEnv, options: StageOptions): StagedExcludes {
 	const found = hostExcludesPath(env, options.projectDir);
 	if (!found) return {};
 	const source = found.file;
@@ -217,7 +228,13 @@ export function stageHostExcludes(env: NodeJS.ProcessEnv = process.env, options:
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sandbox-git-"));
 		fs.writeFileSync(path.join(dir, "ignore"), bytes, { mode: 0o444 });
 	} catch (error) {
-		if (dir) fs.rmSync(dir, { recursive: true, force: true });
+		if (dir) {
+			try {
+				fs.rmSync(dir, { recursive: true, force: true });
+			} catch {
+				// Only a temp dir left behind; the refusal below is what matters.
+			}
+		}
 		return refuse(`could not copy it (${(error as Error).message})`);
 	}
 	return { dir, source };

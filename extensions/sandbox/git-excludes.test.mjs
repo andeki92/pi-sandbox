@@ -248,3 +248,34 @@ test("the guest's git is set by absolute path, never through a host-command shim
 	assert.ok(!argv[0].startsWith(`${GUEST_BIN_DIR}/`));
 	assert.deepEqual(argv.slice(1), ["config", "--global", "core.excludesFile", GUEST_GIT_EXCLUDES_FILE]);
 });
+
+test("a global config named by a relative GIT_CONFIG_GLOBAL inside the project can't choose the host file", () =>
+	withHome(({ home, project, env, stage }) => {
+		put(path.join(home, "notes.txt"), "private\n");
+		put(path.join(project, "rules.gitconfig"), `[core]\n\texcludesFile = ${home}/notes.txt\n`);
+		refused(stage({}, { ...env, GIT_CONFIG_GLOBAL: "rules.gitconfig" }), /set inside the project/);
+		refused(stage({}, { ...env, GIT_CONFIG_GLOBAL: path.join(project, "rules.gitconfig") }), /set inside the project/);
+	}));
+
+test("staging never throws, even when cleaning up a failed copy fails", () =>
+	withHome(({ home, gitconfig, stage }) => {
+		put(path.join(home, "ignores"), "*.x\n");
+		fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${home}/ignores\n`);
+		const { writeFileSync, rmSync } = fs;
+		fs.writeFileSync = (p, ...rest) => {
+			if (String(p).includes("pi-sandbox-git-")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+			return writeFileSync(p, ...rest);
+		};
+		fs.rmSync = (p, ...rest) => {
+			if (String(p).includes("pi-sandbox-git-")) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+			return rmSync(p, ...rest);
+		};
+		let r;
+		try {
+			r = stage();
+		} finally {
+			fs.writeFileSync = writeFileSync;
+			fs.rmSync = rmSync;
+		}
+		refused(r, /could not copy/);
+	}));
