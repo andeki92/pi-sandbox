@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { GUEST_BIN_DIR } from "./bridge.ts";
+import { isInsideHostPath } from "./mounts.ts";
 import { GUEST_GIT_EXCLUDES_FILE, guestGitConfigArgv, hostExcludesPath, stageHostExcludes } from "./git-excludes.ts";
 
 /** A throwaway HOME with its own global git config and a project; the real ones are never read. */
@@ -64,7 +65,11 @@ test("core.excludesFile set through an [include] is found, with the file that se
 	withHome(({ home, gitconfig, env }) => {
 		put(path.join(home, "inc.gitconfig"), `[core]\n\texcludesFile = ${home}/ignores\n`);
 		fs.writeFileSync(gitconfig, `[include]\n\tpath = ${home}/inc.gitconfig\n`);
-		assert.deepEqual(hostExcludesPath(env), { file: path.join(home, "ignores"), origin: path.join(home, "inc.gitconfig") });
+		assert.deepEqual(hostExcludesPath(env), {
+			file: path.join(home, "ignores"),
+			origin: path.join(home, "inc.gitconfig"),
+			configFiles: [gitconfig, path.join(home, "inc.gitconfig")],
+		});
 	}));
 
 test("a global [includeIf gitdir:] is evaluated for the project", () =>
@@ -278,4 +283,32 @@ test("staging never throws, even when cleaning up a failed copy fails", () =>
 			fs.rmSync = rmSync;
 		}
 		refused(r, /could not copy/);
+	}));
+
+test("a config file inside the project anywhere in the include chain can't choose the host file", () =>
+	withHome(({ home, project, gitconfig, stage }) => {
+		put(path.join(home, "notes.txt"), "private\n");
+		put(path.join(home, "other.gitconfig"), `[core]\n\texcludesFile = ${home}/notes.txt\n`);
+		put(path.join(project, "mid.gitconfig"), `[include]\n\tpath = ${home}/other.gitconfig\n`);
+		fs.writeFileSync(gitconfig, `[include]\n\tpath = ${project}/mid.gitconfig\n`);
+		refused(stage(), /inside the project/);
+	}));
+
+test("a project file whose name starts with two dots is still inside the project", () =>
+	withHome(({ home, project, gitconfig, stage }) => {
+		assert.equal(isInsideHostPath("/a/project", "/a/project/..rules"), true);
+		assert.equal(isInsideHostPath("/a/project", "/a/project/../x"), false);
+		assert.equal(isInsideHostPath("/a/project", "/a/x"), false);
+		put(path.join(home, "notes.txt"), "private\n");
+		put(path.join(project, "..rules.gitconfig"), `[core]\n\texcludesFile = ${home}/notes.txt\n`);
+		fs.writeFileSync(gitconfig, `[include]\n\tpath = ${project}/..rules.gitconfig\n`);
+		refused(stage(), /inside the project/);
+	}));
+
+test("a hard-linked global gitignore is refused: its other names can't be checked", () =>
+	withHome(({ home, outside, gitconfig, stage }) => {
+		put(path.join(outside, "tokens", "gh"), "ghp_SECRET\n");
+		fs.linkSync(path.join(outside, "tokens", "gh"), path.join(home, "ignores"));
+		fs.writeFileSync(gitconfig, `[core]\n\texcludesFile = ${home}/ignores\n`);
+		refused(stage({ credentialPaths: [path.join(outside, "tokens", "gh")] }), /hard link/);
 	}));

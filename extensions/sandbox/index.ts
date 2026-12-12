@@ -258,7 +258,12 @@ export default function (pi: ExtensionAPI) {
 		if (excludes.warning) ctx?.ui.notify(`pi-sandbox: ${excludes.warning}`, "warning");
 		if (excludes.dir) vfsMounts[GUEST_GIT_EXCLUDES_DIR] = new ReadonlyProvider(new RealFSProvider(excludes.dir));
 		const dropExcludes = () => {
-			if (excludes.dir) fs.rmSync(excludes.dir, { recursive: true, force: true });
+			if (!excludes.dir) return;
+			try {
+				fs.rmSync(excludes.dir, { recursive: true, force: true });
+			} catch {
+				// Never hide the boot error behind a temp dir that won't go.
+			}
 		};
 
 		let created: VM;

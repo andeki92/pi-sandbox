@@ -35,6 +35,40 @@ export interface ExcludesSource {
 	file: string;
 	/** The config file that set core.excludesFile; absent for git's default path. */
 	origin?: string;
+	/** Every config file the global config is read from, includes and include targets too. */
+	configFiles?: string[];
+}
+
+/** The files global config is read from: each entry's origin, and every include target. */
+function globalConfigFiles(env: NodeJS.ProcessEnv, cwd: string): string[] {
+	let out = "";
+	try {
+		out = execFileSync("git", ["config", "--global", "--includes", "--show-origin", "--null", "--list"], {
+			cwd,
+			env,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+			timeout: 2000,
+		});
+	} catch {
+		return [];
+	}
+	const files = new Set<string>();
+	const fields = out.split("\0");
+	for (let i = 0; i + 1 < fields.length; i += 2) {
+		const origin = path.resolve(cwd, fields[i].replace(/^file:/, ""));
+		files.add(origin);
+		const nl = fields[i + 1].indexOf("\n");
+		const key = fields[i + 1].slice(0, nl).toLowerCase();
+		if (nl > 0 && /^include(if\..*)?\.path$/.test(key)) {
+			files.add(path.resolve(path.dirname(origin), expandTilde(fields[i + 1].slice(nl + 1), env)));
+		}
+	}
+	return [...files];
+}
+
+function expandTilde(p: string, env: NodeJS.ProcessEnv): string {
+	return p === "~" || p.startsWith("~/") ? path.join(env.HOME || os.homedir(), p.slice(1)) : p;
 }
 
 /**
@@ -69,7 +103,7 @@ export function hostExcludesPath(env: NodeJS.ProcessEnv = process.env, projectDi
 		if (!value) return undefined;
 		const file = path.isAbsolute(value) ? value : projectDir ? path.resolve(projectDir, value) : undefined;
 		if (!file) return undefined;
-		return { file, origin: path.resolve(cwd, origin.replace(/^file:/, "")) };
+		return { file, origin: path.resolve(cwd, origin.replace(/^file:/, "")), configFiles: globalConfigFiles(env, cwd) };
 	}
 	const xdg = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : path.join(home, ".config");
 	return { file: path.join(xdg, "git", "ignore") };
@@ -180,6 +214,9 @@ function stage(env: NodeJS.ProcessEnv, options: StageOptions): StagedExcludes {
 			if (found.origin && insideAny(projectRoots, realOrSelf(found.origin))) {
 				return `core.excludesFile is set inside the project, in ${found.origin}`;
 			}
+			// An include on the way could steer which file outside sets it.
+			const steering = (found.configFiles ?? []).find((f) => insideAny(projectRoots, f) || insideAny(projectRoots, realOrSelf(f)));
+			if (steering) return `the global git config reads ${steering}, inside the project`;
 			if (hops.some((hop) => insideAny(projectRoots, hop)) && !insideAny(projectRoots, real)) {
 				return "it leads out of the project through a path the guest can write";
 			}
@@ -212,6 +249,7 @@ function stage(env: NodeJS.ProcessEnv, options: StageOptions): StagedExcludes {
 		const changed = unsafe(after);
 		if (changed) return refuse(changed);
 		if (!stat.isFile()) return refuse("not a regular file");
+		if (stat.nlink > 1) return refuse("it has another hard link, whose name can't be checked");
 		if (stat.size > MAX_BYTES) return refuse(`larger than ${MAX_BYTES} bytes`);
 		const buffer = Buffer.alloc(MAX_BYTES + 1);
 		const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
