@@ -19,7 +19,9 @@ export function toPosix(value: string): string {
 
 export function isInsideHostPath(root: string, candidate: string): boolean {
 	const relativePath = path.relative(root, candidate);
-	return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+	// Only a ".." step leaves root: a child named "..rules" is still inside.
+	const leaves = relativePath === ".." || relativePath.startsWith(`..${path.sep}`);
+	return relativePath === "" || (!leaves && !path.isAbsolute(relativePath));
 }
 
 /** Host drive mount roots: WSL's /mnt (Windows drives) and macOS's /Volumes. */

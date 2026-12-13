@@ -48,6 +48,13 @@ import {
 	resolveHostGitIdentity,
 } from "./policy.ts";
 import { GUEST_BIN_DIR, handleBridgeRequest, isBridgeRequest, loadHostCommands, writeGuestShims } from "./bridge.ts";
+import {
+	GUEST_GIT_EXCLUDES_DIR,
+	GUEST_GIT_EXCLUDES_FILE,
+	guestGitConfigArgv,
+	hostCredentialPaths,
+	stageHostExcludes,
+} from "./git-excludes.ts";
 import { protectWorkspace } from "./protect.ts";
 import { decideTool, loadToolPolicy, type ToolPolicy } from "./tools.ts";
 
@@ -132,6 +139,8 @@ export default function (pi: ExtensionAPI) {
 	let activeSkillMounts: ReadOnlyHostMount[] = [];
 	let activeHostCommands: string[] = [];
 	let shimDir: string | undefined;
+	let excludesDir: string | undefined;
+	let activeGitExcludes: string | null = null;
 	// Deny every host tool until the config has loaded.
 	let activeToolPolicy: ToolPolicy = { allow: [], ask: [], deny: [] };
 
@@ -240,27 +249,65 @@ export default function (pi: ExtensionAPI) {
 			vfsMounts[mount.guestDir] = new ReadonlyProvider(new RealFSProvider(mount.realHostDir));
 		}
 		if (shimDir) vfsMounts[GUEST_BIN_DIR] = new ReadonlyProvider(new RealFSProvider(shimDir));
-
-		const created = await VM.create({
-			sessionLabel: `pi ${path.basename(realLocalCwd)}`,
-			sandbox: {
-				vmm: backend.vmm,
-				...(backend.imagePath ? { imagePath: backend.imagePath } : {}),
-				...(backend.krunRunnerPath ? { krunRunnerPath: backend.krunRunnerPath } : {}),
-				...(backend.qemuPath ? { qemuPath: backend.qemuPath } : {}),
-			},
-			rootfs: { mode: backend.rootfsMode },
-			httpHooks,
-			env: guestEnv,
-			dns: { mode: "synthetic" },
-			allowWebSockets: false,
-			vfs: { mounts: vfsMounts },
+		// The host's global gitignore, read-only; the rest of its git config stays on the host.
+		// This start owns the copy until the VM is up, and removes it if the start fails.
+		const excludes = stageHostExcludes(process.env, {
+			projectDir: realLocalCwd,
+			credentialPaths: hostCredentialPaths(process.env, sandboxConfig.github),
 		});
+		if (excludes.warning) ctx?.ui.notify(`pi-sandbox: ${excludes.warning}`, "warning");
+		if (excludes.dir) vfsMounts[GUEST_GIT_EXCLUDES_DIR] = new ReadonlyProvider(new RealFSProvider(excludes.dir));
+		const dropExcludes = () => {
+			if (!excludes.dir) return;
+			try {
+				fs.rmSync(excludes.dir, { recursive: true, force: true });
+			} catch {
+				// Never hide the boot error behind a temp dir that won't go.
+			}
+		};
 
-		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"], {
-			env: guestEnv,
-		});
-		shellPath = bashProbe.stdout.trim() || "/bin/sh";
+		let created: VM;
+		let gitExcludes: string | null = null;
+		try {
+			created = await VM.create({
+				sessionLabel: `pi ${path.basename(realLocalCwd)}`,
+				sandbox: {
+					vmm: backend.vmm,
+					...(backend.imagePath ? { imagePath: backend.imagePath } : {}),
+					...(backend.krunRunnerPath ? { krunRunnerPath: backend.krunRunnerPath } : {}),
+					...(backend.qemuPath ? { qemuPath: backend.qemuPath } : {}),
+				},
+				rootfs: { mode: backend.rootfsMode },
+				httpHooks,
+				env: guestEnv,
+				dns: { mode: "synthetic" },
+				allowWebSockets: false,
+				vfs: { mounts: vfsMounts },
+			});
+
+			const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"], {
+				env: guestEnv,
+			});
+			shellPath = bashProbe.stdout.trim() || "/bin/sh";
+			if (excludes.dir) {
+				// /root is the guest's tmpfs home, so this is its global config, and the agent can still add to it.
+				const set = await created
+					.exec(guestGitConfigArgv(), { env: guestEnv })
+					.catch((error: unknown) => ({ exitCode: -1, stderr: String(error) }));
+				gitExcludes = `${excludes.source} -> ${GUEST_GIT_EXCLUDES_FILE}`;
+				if (set.exitCode !== 0) {
+					// Still mounted and readable, so say so rather than "none".
+					gitExcludes += " (mounted, but the guest's core.excludesFile is not set)";
+					ctx?.ui.notify(`pi-sandbox: could not set the guest's core.excludesFile: ${set.stderr.trim()}`, "warning");
+				}
+			}
+		} catch (error) {
+			dropExcludes();
+			throw error;
+		}
+		if (excludesDir) fs.rmSync(excludesDir, { recursive: true, force: true });
+		excludesDir = excludes.dir;
+		activeGitExcludes = gitExcludes;
 		vm = created;
 		activeBackend = backend;
 		activeGuestEnv = guestEnv;
@@ -301,21 +348,31 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
-		if (shimDir) fs.rmSync(shimDir, { recursive: true, force: true });
-		shimDir = undefined;
 		const activeVm = vm;
 		vm = undefined;
 		vmStarting = undefined;
-		if (!activeVm) return;
-		if (ctx.hasUI) {
-			ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("muted", "Sandbox: stopping"));
-		}
 		try {
-			await activeVm.close();
-		} finally {
+			if (!activeVm) return;
 			if (ctx.hasUI) {
-				ctx.ui.setStatus("gondolin", undefined);
+				ctx.ui.setStatus("gondolin", ctx.ui.theme.fg("muted", "Sandbox: stopping"));
 			}
+			try {
+				await activeVm.close();
+			} finally {
+				if (ctx.hasUI) {
+					ctx.ui.setStatus("gondolin", undefined);
+				}
+			}
+		} finally {
+			// After the VM is down, and never in its way: what's left behind is only a temp dir.
+			for (const dir of [shimDir, excludesDir]) {
+				if (!dir) continue;
+				try {
+					fs.rmSync(dir, { recursive: true, force: true });
+				} catch {}
+			}
+			shimDir = undefined;
+			excludesDir = undefined;
 		}
 	});
 
@@ -379,6 +436,7 @@ export default function (pi: ExtensionAPI) {
 					`Backend: ${activeBackend?.vmm ?? "unknown"} (rootfs: ${activeBackend?.rootfsMode ?? "unknown"})`,
 					`Workspace mount: ${realLocalCwd} -> ${activeBackend?.guestWorkspace ?? "/workspace"}`,
 					`Trusted skill mounts (ro): ${activeSkillMounts.length}`,
+					`Global gitignore (ro): ${activeGitExcludes ?? "none"}`,
 					`Guest shell: ${shellPath}`,
 					`GitHub auth (host-substituted placeholder): ${activeGhAuthSource ?? "none (configure [github] in ~/.config/pi-sandbox/sandbox.toml or sandbox.local.toml)"}`,
 					`GitHub repo allowlist: ${activeAllowedRepos.length > 0 ? activeAllowedRepos.join(", ") : "(empty — all GitHub repository access denied)"}`,
