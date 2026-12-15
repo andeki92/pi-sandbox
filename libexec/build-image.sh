@@ -3,6 +3,7 @@
 # git, gh (GitHub CLI), ripgrep, jq, node, python3, and uv, plus
 # pre-baked /etc/gitconfig (gh HTTPS credential helper) and /workspace mount point.
 # tini runs as PID 1 and reaps orphaned processes (image/rootfs-init-extra.sh).
+# `[image] packages` in the sandbox config adds Alpine packages (libexec/image-extras.mjs).
 #
 # Safe to re-run; pass --force to rebuild even when pi-sandbox:latest already exists.
 
@@ -24,7 +25,8 @@ Usage: pi-sandbox build-image [--force] [--tag REF]
 
 Builds and tags the Gondolin guest image (default: pi-sandbox:latest)
 with git, gh (github-cli), ripgrep, jq, node, python3, and uv, and tini
-as PID 1 to reap orphaned processes.
+as PID 1 to reap orphaned processes, plus any [image] packages from the
+sandbox config.
 EOF
       exit 0
       ;;
@@ -74,9 +76,16 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   die "Missing image-build prerequisites: ${missing[*]}. Install via: sudo apt install cpio lz4 e2fsprogs (or brew install cpio lz4 e2fsprogs)."
 fi
 
-log "Building Gondolin image $IMAGE_TAG for $TARGET_ARCH from $BUILD_CFG..."
 BUILD_OUT="$(mktemp -d "${TMPDIR:-/tmp}/gondolin-pi-sandbox.XXXXXX")"
-trap 'rm -rf "$BUILD_OUT"' EXIT
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-sandbox-image-extras.XXXXXX")"
+trap 'rm -rf "$BUILD_OUT" "$STAGE_DIR"' EXIT
+
+# `[image] packages` from the sandbox config: a staged copy of the build config with
+# them added, or image/build-config.json itself when there are none.
+BUILD_CFG="$(PI_SANDBOX_ROOT="$PI_SANDBOX_ROOT" node "$PI_SANDBOX_ROOT/libexec/image-extras.mjs" stage "$STAGE_DIR" "$TARGET_ARCH")" ||
+  die "Could not add the [image] packages from the sandbox config (see above)."
+
+log "Building Gondolin image $IMAGE_TAG for $TARGET_ARCH from $BUILD_CFG..."
 
 "$GONDOLIN_BIN" build --config "$BUILD_CFG" --arch "$TARGET_ARCH" --output "$BUILD_OUT"
 

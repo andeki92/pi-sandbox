@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // The guest image's recipe hash: sha256 over every file under image/ (path and
-// content, in sorted order). `pi-sandbox upgrade` rebuilds the image only when
-// the hash a new release gives differs from the one recorded for the image built.
+// content, in sorted order), and the `[image] packages` the sandbox config adds.
+// `pi-sandbox upgrade` rebuilds the image only when the hash differs from the one
+// recorded for the image built: a new release's image/, or a changed package list.
 //
-//   image-hash.mjs [root]            print the hash of <root>/image (default: this package)
+//   image-hash.mjs [root]            print the hash of <root>/image and the configured packages
+//                                    (default root: this package)
 //   image-hash.mjs --record [root]   record it as the hash of the pi-sandbox:latest image,
 //                                    in the state of the install at <root>
 import crypto from "node:crypto";
@@ -11,6 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { configuredPackages } from "./image-extras.mjs";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -34,7 +37,8 @@ export function stateDir(root = PACKAGE_ROOT, env = process.env) {
 	return path.join(env.PI_CODING_AGENT_DIR || path.join(env.HOME || os.homedir(), ".pi", "agent"), "pi-sandbox");
 }
 
-export function imageRecipeHash(root = PACKAGE_ROOT) {
+/** `packages`: the `[image] packages` added (configuredPackages); none leaves the hash of image/ alone. */
+export function imageRecipeHash(root = PACKAGE_ROOT, packages = []) {
 	const dir = path.join(root, "image");
 	const files = [];
 	const walk = (rel) => {
@@ -50,6 +54,7 @@ export function imageRecipeHash(root = PACKAGE_ROOT) {
 		const content = fs.readFileSync(path.join(dir, file));
 		hash.update(`${file}\0${content.length}\0`).update(content);
 	}
+	if (packages.length) hash.update(`[image] packages\0${JSON.stringify([...new Set(packages)].sort())}`);
 	return hash.digest("hex");
 }
 
@@ -72,7 +77,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
 	const args = process.argv.slice(2);
 	const record = args[0] === "--record";
 	const root = (record ? args[1] : args[0]) ?? PACKAGE_ROOT;
-	const hash = imageRecipeHash(root);
+	const hash = imageRecipeHash(root, configuredPackages());
 	if (record) recordImageHash(hash, root);
 	else process.stdout.write(`${hash}\n`);
 }

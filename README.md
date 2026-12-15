@@ -58,7 +58,7 @@ From a clone anywhere else (for development), `bin/pi-sandbox bootstrap` registe
 Installed this way, pi-sandbox keeps itself on its latest release. Before a session starts, the `pi` launcher asks GitHub for the latest release, at most once an hour. If it's newer than the installed version, the launcher installs it, then starts the session:
 
 - **Which release:** GitHub's latest, never a draft or a prerelease. Its tag must be annotated, on `main`, and name the version `package.json` gives at that tag. Anything else is refused and the installed version stays.
-- **What happens:** the checkout moves to the tag and Pi's settings point at it. Then the dependencies are installed (the old ones kept aside), the launcher is refreshed, and the preflight runs. The guest image is rebuilt when its recipe (`image/`) differs from the one it was built from, which takes a few minutes. An image named by `PI_SANDBOX_IMAGE` or `[vm] image`, other than `pi-sandbox:latest`, is never rebuilt.
+- **What happens:** the checkout moves to the tag and Pi's settings point at it. Then the dependencies are installed (the old ones kept aside), the launcher is refreshed, and the preflight runs. The guest image is rebuilt when its recipe (`image/`, and the [`[image] packages`](#image-packages) the config adds) differs from the one it was built from, which takes a few minutes. An image named by `PI_SANDBOX_IMAGE` or `[vm] image`, other than `pi-sandbox:latest`, is never rebuilt.
 - **When something fails:** a failed step tries to restore the previous version, with the dependencies it had. An update cut short (a crash, a closed terminal) is carried on by the next launch. If restoring fails too, `pi-sandbox upgrade` exits 4, the launcher says so, and the next launch tries again; `pi-sandbox bootstrap` repairs it at once. A launch that has waited 15 minutes for another update still running doesn't start. Without network, the session starts on the installed version with a warning, and the check is tried again after ten minutes.
 - **Where it keeps its state:** `~/.pi/agent/pi-sandbox/`, which the sandbox never mounts, so nothing in a guest can steer an update. One lock serialises updates, so a launch waits out one in progress.
 - **Doing it by hand:** `pi-sandbox upgrade` updates now. `pi-sandbox upgrade --check` only reports. `PI_SANDBOX_AUTO_UPGRADE=0` turns the launcher's check off.
@@ -99,6 +99,9 @@ deny = ["mcp__*"]                              # wins over ask and allow
 [workspace]
 protect = ["Makefile"]                         # more read-only paths
 
+[image]
+packages = ["shellcheck", "lefthook@edge/testing"]   # baked into the guest image
+
 [host_commands.mytool]                         # run a host binary from the VM
 path = "~/.local/bin/mytool"
 subcommands = ["status", "open"]
@@ -128,6 +131,15 @@ The VM can read but not create, change, move or delete these (`EACCES`):
 - **Deletion isn't prevented.** The VM can still delete or rewrite every other file, git history included. Push what matters, or protect `.git/objects` and `.git/refs` (commits in the VM then fail).
 
 The list follows Claude Code's sandbox; Codex instead makes all of `.git` read-only.
+
+### Image packages
+
+`[image] packages` adds Alpine packages to the managed `pi-sandbox:latest` image, for the tools a project's own checks need in the guest: linters, git hooks, secret scanners. The guest's root filesystem is read-only, so they can't be installed in a session.
+
+- **From the release:** a plain name (`"shellcheck"`) comes from the image's Alpine release, `main` or `community`, with its dependencies.
+- **From edge:** `"lefthook@edge/testing"` (or `@edge/main`, `@edge/community`) is for a package only Alpine's edge has. Its `.apk` is downloaded and copied into the image, and its dependencies come from the release; one that needs libraries the release doesn't provide is refused. Best for self-contained binaries, such as Go tools.
+- **Fails closed:** a name that isn't in the index, or a download whose size doesn't match it, stops the build; nothing is silently left out.
+- **Rebuilds:** the list is part of the image recipe, so changing it rebuilds the image at the next hourly check, or now with `pi-sandbox upgrade` (or `pi-sandbox build-image --force`). A custom `[vm] image` is left alone.
 
 ### Host commands
 

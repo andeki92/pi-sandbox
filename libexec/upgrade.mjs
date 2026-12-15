@@ -17,7 +17,8 @@
 // package.json gives at that tag. Installing moves the checkout to the tag, points
 // Pi's settings at it, installs the dependencies (the installed ones kept aside),
 // refreshes the managed launcher, runs the session preflight, and rebuilds the
-// managed guest image when its recipe (image/) differs from the one it was built from.
+// managed guest image when its recipe (image/, and the `[image] packages` the sandbox
+// config adds) differs from the one it was built from.
 //
 // The update is journalled before anything moves. A failed step rolls back to the
 // previous version, with the dependencies it had; an update or a rollback cut short
@@ -46,6 +47,7 @@ import { fileURLToPath } from "node:url";
 // Only Node built-ins below these: the updater runs while node_modules is moved aside.
 import { DEFAULT_CUSTOM_IMAGE_TAG } from "../extensions/sandbox/backend.ts";
 import { expandHomePath, loadSandboxConfig } from "../extensions/sandbox/config.ts";
+import { configuredPackages } from "./image-extras.mjs";
 import { imageRecipeHash, recordedImageHash, recordImageHash, stateDir } from "./image-hash.mjs";
 
 const env = process.env;
@@ -289,10 +291,13 @@ function managedImagePresent() {
 	});
 }
 
-/** Rebuild the managed image when it is missing or its recipe differs from the one it was built from; true if it did. */
+/**
+ * Rebuild the managed image when it is missing or its recipe (image/ and the `[image] packages`
+ * the config adds) differs from the one it was built from; true if it did.
+ */
 function reconcileImage() {
 	if (!managedImage()) return false;
-	const hash = imageRecipeHash(ROOT);
+	const hash = imageRecipeHash(ROOT, configuredPackages(env));
 	if (hash === recordedImageHash(ROOT, env) && managedImagePresent()) return false;
 	say(`The guest image recipe changed: rebuilding ${DEFAULT_CUSTOM_IMAGE_TAG} (a few minutes)...`);
 	step("image", "bash", [path.join(ROOT, "libexec", "build-image.sh"), "--force"], { env: { PI_SANDBOX_IMAGE: DEFAULT_CUSTOM_IMAGE_TAG } });

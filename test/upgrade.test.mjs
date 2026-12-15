@@ -136,7 +136,12 @@ function setup({ imageRecorded = true } = {}) {
 	const recordedHash = () => (fs.existsSync(recipeFile) ? fs.readFileSync(recipeFile, "utf8").trim() : undefined);
 	const recordImage = () => {
 		fs.mkdirSync(state, { recursive: true });
-		const hash = sh(tmp, "node", [path.join(path.dirname(SCRIPT), "image-hash.mjs"), root]);
+		// With this install's config, as the updater reads it: its [image] packages are part of the recipe.
+		const env = { ...process.env, PI_SANDBOX_CONFIG_DIR: config };
+		delete env.PI_SANDBOX_CONFIG;
+		const r = spawnSync("node", [path.join(path.dirname(SCRIPT), "image-hash.mjs"), root], { cwd: tmp, encoding: "utf8", env });
+		if (r.status !== 0) throw new Error(`image-hash.mjs: ${r.stderr}`);
+		const hash = r.stdout.trim();
 		fs.writeFileSync(recipeFile, `${hash}\n`);
 		return hash;
 	};
@@ -269,6 +274,25 @@ test("an install that is up to date still rebuilds an image that lags its recipe
 		assert.equal(failed.code, 0, failed.out);
 		assert.match(failed.out, /WARN: image failed.*the guest image stays as it is/s);
 		assert.equal(t.head(), "v0.3.0");
+	}));
+
+test("changing [image] packages rebuilds the managed image, once", () =>
+	withInstall((t) => {
+		assert.equal(t.upgrade().code, 0);
+		assert.deepEqual(t.steps(), []);
+		const before = t.recordedHash();
+		fs.writeFileSync(path.join(t.config, "sandbox.toml"), '[image]\npackages = ["shellcheck"]\n');
+		const r = t.upgrade();
+		assert.equal(r.code, 0, r.out);
+		assert.deepEqual(t.steps(), ["image"]);
+		assert.notEqual(t.recordedHash(), before);
+		assert.equal(t.recordImage(), t.recordedHash());
+		assert.equal(t.upgrade().code, 0);
+		assert.deepEqual(t.steps(), ["image"]);
+		// A custom image is never rebuilt for them.
+		fs.writeFileSync(path.join(t.config, "sandbox.toml"), '[vm]\nimage = "my-image:1"\n[image]\npackages = ["yamllint"]\n');
+		assert.equal(t.upgrade().code, 0);
+		assert.deepEqual(t.steps(), ["image"]);
 	}));
 
 test("a managed image that is gone is rebuilt, even with its recipe recorded", () =>
