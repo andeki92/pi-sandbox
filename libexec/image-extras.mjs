@@ -3,9 +3,16 @@
 // sandbox config. build-image.sh stages a build config with them; image-hash.mjs
 // folds the list into the recipe hash, so changing it rebuilds the image.
 //
+//   image-extras.mjs packages
+//       print the package list to build with, as JSON: the snapshot build-image.sh
+//       stages and records the recipe hash for, so both describe one list
 //   image-extras.mjs stage <out dir> <arch>
 //       print the path of the build config to build from: image/build-config.json
 //       itself when there are no extras, else a copy in <out dir> with them added
+//
+// Both read PI_SANDBOX_IMAGE_PACKAGES (a JSON array) when it is set, and the sandbox
+// config otherwise: build-image.sh and the updater set it to the list they hash, so a
+// config edited mid-build can't leave a recorded hash for packages that weren't built.
 //
 // A plain name comes from the image's own Alpine release (main, community): it is
 // added to rootfsPackages, and Gondolin installs it with its dependencies. A name
@@ -14,12 +21,15 @@
 // unpacked into <out dir>, and copied into the rootfs, while its dependencies come
 // from the release. That suits self-contained binaries such as Go tools; a package
 // built against libraries newer than the release's is refused when its dependencies
-// don't resolve there.
+// don't resolve there. An edge package with a versioned dependency ("musl=1.2.6-r7")
+// is refused: Gondolin resolves dependencies by name only, so the constraint couldn't
+// be held.
 //
 // Every name, and every dependency of an edge package, must resolve in the release's
 // package index: a typo fails the build instead of leaving the package out. Downloads
 // are over HTTPS from the image's Alpine mirror, as Gondolin's own; an edge .apk must
-// have the size its index gives.
+// have the size its index gives, and the index must give one. A version the index
+// gives is used in a file name only once it is a plain version string.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -30,10 +40,31 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const DEFAULT_MIRROR = "https://dl-cdn.alpinelinux.org/alpine";
 const FETCH_TIMEOUT_MS = 120_000;
 
+const normalise = (packages) => [...new Set(packages)].sort();
+
 /** `[image] packages` from the sandbox config, sorted and without duplicates. */
 export function configuredPackages(env = process.env) {
-	return [...new Set(loadSandboxConfig(env).image.packages)].sort();
+	return normalise(loadSandboxConfig(env).image.packages);
 }
+
+/** The package list to build with: PI_SANDBOX_IMAGE_PACKAGES (a snapshot) when set, else the config's. */
+export function imagePackages(env = process.env) {
+	const raw = env.PI_SANDBOX_IMAGE_PACKAGES;
+	if (raw === undefined) return configuredPackages(env);
+	let list;
+	try {
+		list = JSON.parse(raw);
+	} catch {
+		throw new Error("PI_SANDBOX_IMAGE_PACKAGES is not JSON.");
+	}
+	if (!Array.isArray(list) || list.some((p) => typeof p !== "string" || !IMAGE_PACKAGE_PATTERN.test(p))) {
+		throw new Error("PI_SANDBOX_IMAGE_PACKAGES must be a JSON array of [image] packages entries.");
+	}
+	return normalise(list);
+}
+
+/** An Alpine package version as the index gives it, safe as part of a file name. */
+const VERSION_PATTERN = /^[0-9][0-9A-Za-z_.+~]*-r[0-9]+$/;
 
 /** Parse an APKINDEX into records keyed by field letter (P name, V version, D deps, p provides, S size). */
 export function parseApkIndex(text) {
@@ -125,7 +156,12 @@ export async function stageBuildConfig({ root = PACKAGE_ROOT, outDir, arch, pack
 			if (!edgeIndexes.has(repoUrl)) edgeIndexes.set(repoUrl, await fetchIndex(repoUrl, arch, work));
 			const record = edgeIndexes.get(repoUrl).find((r) => r.P === name);
 			if (!record) throw new Error(`${name} is not in Alpine ${where} for ${arch}.`);
-			const wanted = (record.D ?? "").split(" ").filter((t) => t && !t.startsWith("!")).map(depName);
+			if (!VERSION_PATTERN.test(record.V ?? "")) throw new Error(`${name} in Alpine ${where} has an unusable version ${JSON.stringify(record.V)}.`);
+			if (!/^[1-9][0-9]*$/.test(record.S ?? "")) throw new Error(`${name} ${record.V} in Alpine ${where} has no usable size in its index.`);
+			const tokens = (record.D ?? "").split(" ").filter((t) => t && !t.startsWith("!"));
+			const versioned = tokens.filter((t) => depName(t) !== t);
+			if (versioned.length) throw new Error(`${name} ${record.V} from ${where} needs ${versioned.join(", ")}; versioned dependencies of an edge package aren't supported.`);
+			const wanted = tokens;
 			const unmet = wanted.filter((d) => !inRelease.has(d));
 			if (unmet.length) throw new Error(`${name} ${record.V} from ${where} depends on ${unmet.join(", ")}, which Alpine ${branch} doesn't provide.`);
 			deps.push(...wanted);
@@ -133,7 +169,7 @@ export async function stageBuildConfig({ root = PACKAGE_ROOT, outDir, arch, pack
 			const apk = path.join(work, `${name}-${record.V}.apk`);
 			await download(`${repoUrl}/${arch}/${name}-${record.V}.apk`, apk);
 			const size = fs.statSync(apk).size;
-			if (record.S && Number(record.S) !== size) throw new Error(`${name}-${record.V}.apk is ${size} bytes; its index says ${record.S}.`);
+			if (Number(record.S) !== size) throw new Error(`${name}-${record.V}.apk is ${size} bytes; its index says ${record.S}.`);
 			// The .apk is its signature, control and data tar segments, gzipped back to back:
 			// one tar stream. The control files (.PKGINFO, .SIGN.*, install scripts) are dropped.
 			const unpacked = fs.mkdtempSync(path.join(work, `${name}-`));
@@ -161,13 +197,18 @@ export async function stageBuildConfig({ root = PACKAGE_ROOT, outDir, arch, pack
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	const [cmd, outDir, arch] = process.argv.slice(2);
-	if (cmd !== "stage" || !outDir || !["x86_64", "aarch64"].includes(arch ?? "")) {
-		process.stderr.write("Usage: image-extras.mjs stage <out dir> <x86_64|aarch64>\n");
+	const usage = cmd === "packages" ? false : cmd !== "stage" || !outDir || !["x86_64", "aarch64"].includes(arch ?? "");
+	if (usage) {
+		process.stderr.write("Usage: image-extras.mjs packages | image-extras.mjs stage <out dir> <x86_64|aarch64>\n");
 		process.exit(2);
 	}
 	const say = (msg) => process.stderr.write(`[pi-sandbox] ${msg}\n`);
 	try {
-		const packages = configuredPackages();
+		const packages = imagePackages();
+		if (cmd === "packages") {
+			process.stdout.write(`${JSON.stringify(packages)}\n`);
+			process.exit(0);
+		}
 		if (packages.length) say(`Adding [image] packages: ${packages.join(" ")}`);
 		const file = await stageBuildConfig({ root: process.env.PI_SANDBOX_ROOT || PACKAGE_ROOT, outDir: path.resolve(outDir), arch, packages, log: say });
 		process.stdout.write(`${file}\n`);

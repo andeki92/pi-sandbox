@@ -80,8 +80,14 @@ BUILD_OUT="$(mktemp -d "${TMPDIR:-/tmp}/gondolin-pi-sandbox.XXXXXX")"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-sandbox-image-extras.XXXXXX")"
 trap 'rm -rf "$BUILD_OUT" "$STAGE_DIR"' EXIT
 
-# `[image] packages` from the sandbox config: a staged copy of the build config with
-# them added, or image/build-config.json itself when there are none.
+# `[image] packages` from the sandbox config, read once: the build stages this
+# snapshot and records the recipe hash for it, even if the config changes meanwhile.
+# The updater passes the list it hashed in PI_SANDBOX_IMAGE_PACKAGES.
+PI_SANDBOX_IMAGE_PACKAGES="$(node "$PI_SANDBOX_ROOT/libexec/image-extras.mjs" packages)" ||
+  die "Could not read the [image] packages from the sandbox config (see above)."
+export PI_SANDBOX_IMAGE_PACKAGES
+
+# A staged copy of the build config with them added, or image/build-config.json itself when there are none.
 BUILD_CFG="$(PI_SANDBOX_ROOT="$PI_SANDBOX_ROOT" node "$PI_SANDBOX_ROOT/libexec/image-extras.mjs" stage "$STAGE_DIR" "$TARGET_ARCH")" ||
   die "Could not add the [image] packages from the sandbox config (see above)."
 

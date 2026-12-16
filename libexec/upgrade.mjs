@@ -47,7 +47,7 @@ import { fileURLToPath } from "node:url";
 // Only Node built-ins below these: the updater runs while node_modules is moved aside.
 import { DEFAULT_CUSTOM_IMAGE_TAG } from "../extensions/sandbox/backend.ts";
 import { expandHomePath, loadSandboxConfig } from "../extensions/sandbox/config.ts";
-import { configuredPackages } from "./image-extras.mjs";
+import { imagePackages } from "./image-extras.mjs";
 import { imageRecipeHash, recordedImageHash, recordImageHash, stateDir } from "./image-hash.mjs";
 
 const env = process.env;
@@ -297,10 +297,14 @@ function managedImagePresent() {
  */
 function reconcileImage() {
 	if (!managedImage()) return false;
-	const hash = imageRecipeHash(ROOT, configuredPackages(env));
+	// One snapshot of the package list: the one hashed is the one the build stages.
+	const packages = imagePackages(env);
+	const hash = imageRecipeHash(ROOT, packages);
 	if (hash === recordedImageHash(ROOT, env) && managedImagePresent()) return false;
 	say(`The guest image recipe changed: rebuilding ${DEFAULT_CUSTOM_IMAGE_TAG} (a few minutes)...`);
-	step("image", "bash", [path.join(ROOT, "libexec", "build-image.sh"), "--force"], { env: { PI_SANDBOX_IMAGE: DEFAULT_CUSTOM_IMAGE_TAG } });
+	step("image", "bash", [path.join(ROOT, "libexec", "build-image.sh"), "--force"], {
+		env: { PI_SANDBOX_IMAGE: DEFAULT_CUSTOM_IMAGE_TAG, PI_SANDBOX_IMAGE_PACKAGES: JSON.stringify(packages) },
+	});
 	recordImageHash(hash, ROOT, env);
 	return true;
 }

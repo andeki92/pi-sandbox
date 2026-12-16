@@ -140,6 +140,7 @@ The list follows Claude Code's sandbox; Codex instead makes all of `.git` read-o
 - **From edge:** `"lefthook@edge/testing"` (or `@edge/main`, `@edge/community`) is for a package only Alpine's edge has. Its `.apk` is downloaded and copied into the image, and its dependencies come from the release; one that needs libraries the release doesn't provide is refused. Best for self-contained binaries, such as Go tools.
 - **Fails closed:** a name that isn't in the index, or a download whose size doesn't match it, stops the build; nothing is silently left out.
 - **Rebuilds:** the list is part of the image recipe, so changing it rebuilds the image at the next hourly check, or now with `pi-sandbox upgrade` (or `pi-sandbox build-image --force`). A custom `[vm] image` is left alone.
+- **One image per machine:** `pi-sandbox:latest` holds the packages of the config it was last built with. Configs that differ in `[image] packages` (another `PI_SANDBOX_CONFIG`, say) share it, so the last one to rebuild wins. Give such a setup its own image, built with `pi-sandbox build-image --tag`, and name it in its `[vm] image`.
 
 ### Host commands
 

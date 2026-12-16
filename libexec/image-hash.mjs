@@ -8,12 +8,13 @@
 //                                    (default root: this package)
 //   image-hash.mjs --record [root]   record it as the hash of the pi-sandbox:latest image,
 //                                    in the state of the install at <root>
+// The packages are PI_SANDBOX_IMAGE_PACKAGES when set (the list a build used), else the config's.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { configuredPackages } from "./image-extras.mjs";
+import { imagePackages } from "./image-extras.mjs";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -37,7 +38,7 @@ export function stateDir(root = PACKAGE_ROOT, env = process.env) {
 	return path.join(env.PI_CODING_AGENT_DIR || path.join(env.HOME || os.homedir(), ".pi", "agent"), "pi-sandbox");
 }
 
-/** `packages`: the `[image] packages` added (configuredPackages); none leaves the hash of image/ alone. */
+/** `packages`: the `[image] packages` added (imagePackages); none leaves the hash of image/ alone. */
 export function imageRecipeHash(root = PACKAGE_ROOT, packages = []) {
 	const dir = path.join(root, "image");
 	const files = [];
@@ -77,7 +78,8 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
 	const args = process.argv.slice(2);
 	const record = args[0] === "--record";
 	const root = (record ? args[1] : args[0]) ?? PACKAGE_ROOT;
-	const hash = imageRecipeHash(root, configuredPackages());
+	// The snapshot build-image.sh built with (PI_SANDBOX_IMAGE_PACKAGES), not a fresh read of the config.
+	const hash = imageRecipeHash(root, imagePackages());
 	if (record) recordImageHash(hash, root);
 	else process.stdout.write(`${hash}\n`);
 }

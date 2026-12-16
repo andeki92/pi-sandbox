@@ -19,9 +19,11 @@ const URL_ = "https://github.com/acme/pi-sandbox";
 // only, KILL_AT_STEP kills the updater there once (as a crash would), SLEEP_STEP makes
 // that step take a second, and BREAK_JOURNAL_AT turns the journal into a directory at
 // that step, so it can't be written. "image-present" answers no when IMAGE_MISSING is set.
+// PACKAGES_LOG records the [image] packages snapshot each step is handed.
 const FAKE_STEP = `#!/bin/sh
 if [ "$1" = image-present ]; then [ -n "\${IMAGE_MISSING:-}" ] && exit 1; exit 0; fi
 printf '%s\\n' "$1" >> "$STEP_LOG"
+[ -n "\${PACKAGES_LOG:-}" ] && printf '%s %s\\n' "$1" "\${PI_SANDBOX_IMAGE_PACKAGES:-}" >> "$PACKAGES_LOG"
 [ -n "\${PATHS_LOG:-}" ] && printf '%s %s %s %s %s %s %s\\n' "$1" "\${PI_CODING_AGENT_DIR:-}" "\${PI_BIN_DIR:-}" "\${PI_SANDBOX_CONFIG:-}" "\${PI_SANDBOX_CONFIG_DIR:-}" "\${PI_SANDBOX_QEMU_PATH:-}" "\${GONDOLIN_KRUN_RUNNER:-}" >> "$PATHS_LOG"
 if [ "$1" = "\${BREAK_JOURNAL_AT:-}" ]; then rm -f "$JOURNAL"; mkdir "$JOURNAL"; echo "$1 broke" >&2; exit 1; fi
 [ "$1" = "\${SLEEP_STEP:-}" ] && sleep 1
@@ -89,7 +91,7 @@ function setup({ imageRecorded = true } = {}) {
 
 	const environmentFor = (extraEnv) => {
 		const inherited = { ...process.env };
-		for (const k of ["PI_SANDBOX_IMAGE", "PI_SANDBOX_CONFIG", "PI_SANDBOX_STATE_DIR", "PI_SANDBOX_AUTO_UPGRADE"]) delete inherited[k];
+		for (const k of ["PI_SANDBOX_IMAGE", "PI_SANDBOX_CONFIG", "PI_SANDBOX_STATE_DIR", "PI_SANDBOX_AUTO_UPGRADE", "PI_SANDBOX_IMAGE_PACKAGES"]) delete inherited[k];
 		return {
 			...inherited,
 			PI_SANDBOX_ROOT: root,
@@ -134,14 +136,17 @@ function setup({ imageRecorded = true } = {}) {
 	const version = () => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
 	const recipeFile = path.join(state, "image-recipe.sha256");
 	const recordedHash = () => (fs.existsSync(recipeFile) ? fs.readFileSync(recipeFile, "utf8").trim() : undefined);
-	const recordImage = () => {
-		fs.mkdirSync(state, { recursive: true });
-		// With this install's config, as the updater reads it: its [image] packages are part of the recipe.
+	/** The recipe hash for this install as it now is, with its config as the updater reads it: its [image] packages count. */
+	const imageHash = () => {
 		const env = { ...process.env, PI_SANDBOX_CONFIG_DIR: config };
-		delete env.PI_SANDBOX_CONFIG;
+		for (const k of ["PI_SANDBOX_CONFIG", "PI_SANDBOX_IMAGE_PACKAGES"]) delete env[k];
 		const r = spawnSync("node", [path.join(path.dirname(SCRIPT), "image-hash.mjs"), root], { cwd: tmp, encoding: "utf8", env });
 		if (r.status !== 0) throw new Error(`image-hash.mjs: ${r.stderr}`);
-		const hash = r.stdout.trim();
+		return r.stdout.trim();
+	};
+	const recordImage = () => {
+		fs.mkdirSync(state, { recursive: true });
+		const hash = imageHash();
 		fs.writeFileSync(recipeFile, `${hash}\n`);
 		return hash;
 	};
@@ -167,7 +172,7 @@ function setup({ imageRecorded = true } = {}) {
 	const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
 	return {
 		tmp, work, root, agent, state, config, g, write, release, latest, upgrade, upgradeLater, steps, head, settings, settingsAs,
-		version, recordedHash, recordImage, journal, journalFile, modules, kept, installedModules, lockDir, holdLock, cleanup,
+		version, recordedHash, imageHash, recordImage, journal, journalFile, modules, kept, installedModules, lockDir, holdLock, cleanup,
 	};
 }
 
@@ -282,11 +287,13 @@ test("changing [image] packages rebuilds the managed image, once", () =>
 		assert.deepEqual(t.steps(), []);
 		const before = t.recordedHash();
 		fs.writeFileSync(path.join(t.config, "sandbox.toml"), '[image]\npackages = ["shellcheck"]\n');
-		const r = t.upgrade();
+		const r = t.upgrade([], { PACKAGES_LOG: path.join(t.tmp, "packages.log") });
 		assert.equal(r.code, 0, r.out);
 		assert.deepEqual(t.steps(), ["image"]);
+		// The updater's own record, untouched: the hash of the list it handed the build.
 		assert.notEqual(t.recordedHash(), before);
-		assert.equal(t.recordImage(), t.recordedHash());
+		assert.equal(t.recordedHash(), t.imageHash());
+		assert.equal(fs.readFileSync(path.join(t.tmp, "packages.log"), "utf8").trim(), 'image ["shellcheck"]');
 		assert.equal(t.upgrade().code, 0);
 		assert.deepEqual(t.steps(), ["image"]);
 		// A custom image is never rebuilt for them.

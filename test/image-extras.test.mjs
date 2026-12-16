@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadSandboxConfig } from "../extensions/sandbox/config.ts";
-import { stageBuildConfig } from "../libexec/image-extras.mjs";
+import { imagePackages, stageBuildConfig } from "../libexec/image-extras.mjs";
 import { imageRecipeHash } from "../libexec/image-hash.mjs";
 
 const ARCH = "x86_64";
@@ -37,7 +37,8 @@ function writeRepo(dir, records) {
 			tar(pkg, ["-czf", apk, ".PKGINFO", ...new Set(Object.keys(files).map((f) => f.split("/")[0]))]);
 			apkSize = fs.statSync(apk).size;
 		}
-		const all = { ...fields, ...(apkSize !== undefined ? { S: String(size ?? apkSize) } : {}) };
+		// size: a wrong one to give the index, or null to give none.
+		const all = { ...fields, ...(apkSize !== undefined && size !== null ? { S: String(size ?? apkSize) } : {}) };
 		blocks.push(Object.entries(all).map(([k, v]) => `${k}:${v}`).join("\n"));
 	}
 	fs.writeFileSync(path.join(archDir, "APKINDEX"), `${blocks.join("\n\n")}\n\n`);
@@ -161,4 +162,37 @@ test("the recipe hash: unchanged without packages, changed by them, whatever the
 	assert.notEqual(withPackages, plain);
 	assert.equal(imageRecipeHash(root, ["lefthook@edge/testing", "shellcheck", "shellcheck"]), withPackages);
 	assert.notEqual(imageRecipeHash(root, ["shellcheck"]), withPackages);
+});
+
+test("an edge package is refused for a versioned dependency, an unusable version, or no size in its index", async (t) => {
+	const cases = [
+		{ record: { P: "tool", V: "1.0-r0", D: "musl=1.2.6-r7", files: { "usr/bin/tool": "x" } }, error: /needs musl=1\.2\.6-r7; versioned dependencies/ },
+		{ record: { P: "tool", V: "1.0-r0", D: "git>=3", files: { "usr/bin/tool": "x" } }, error: /needs git>=3/ },
+		// A version that would put the download outside the work directory never names a file.
+		{ record: { P: "tool", V: "../../../escaped-r0" }, error: /unusable version "\.\.\/\.\.\/\.\.\/escaped-r0"/ },
+		{ record: { P: "tool", V: "1.0/x-r0" }, error: /unusable version/ },
+		{ record: { P: "tool", V: "1.0-r0", size: null, files: { "usr/bin/tool": "x" } }, error: /no usable size/ },
+	];
+	for (const c of cases) {
+		const { root, outDir } = await setup(t, { edgeRecords: [c.record] });
+		await assert.rejects(stageBuildConfig({ root, outDir, arch: ARCH, packages: ["tool@edge/testing"] }), c.error);
+		assert.equal(fs.existsSync(path.join(path.dirname(outDir), "escaped-r0.apk")), false);
+	}
+	// Versions as Alpine writes them are fine.
+	const { root, outDir } = await setup(t, {
+		edgeRecords: [{ P: "tool", V: "2.2.2_git20240101-r10", files: { "usr/bin/tool": "x" } }],
+	});
+	await stageBuildConfig({ root, outDir, arch: ARCH, packages: ["tool@edge/testing"] });
+});
+
+test("PI_SANDBOX_IMAGE_PACKAGES, the snapshot a build hashes and stages, wins over the config, and is checked", () => {
+	const dir = tmpdir("image-snapshot-");
+	fs.writeFileSync(path.join(dir, "sandbox.toml"), '[image]\npackages = ["yamllint"]\n');
+	const env = { PI_SANDBOX_CONFIG_DIR: dir };
+	assert.deepEqual(imagePackages(env), ["yamllint"]);
+	assert.deepEqual(imagePackages({ ...env, PI_SANDBOX_IMAGE_PACKAGES: '["shellcheck","lefthook@edge/testing","shellcheck"]' }), ["lefthook@edge/testing", "shellcheck"]);
+	assert.deepEqual(imagePackages({ ...env, PI_SANDBOX_IMAGE_PACKAGES: "[]" }), []);
+	for (const bad of ["nope", '"shellcheck"', '["../x"]', "[1]"]) {
+		assert.throws(() => imagePackages({ ...env, PI_SANDBOX_IMAGE_PACKAGES: bad }), /PI_SANDBOX_IMAGE_PACKAGES/, bad);
+	}
 });
