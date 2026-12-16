@@ -29,6 +29,10 @@ export interface SandboxFileConfig {
 	};
 	/** [host_commands.<name>]: host binaries the guest may run through the bridge (bridge.ts). */
 	hostCommands: Record<string, { path?: string; subcommands?: string[]; timeoutSeconds?: number }>;
+	/** [image]: extra Alpine packages baked into the managed image (libexec/image-extras.mjs). Combined across files. */
+	image: {
+		packages: string[];
+	};
 	/** Host-side tools: deny > ask > allow; anything unlisted is denied. Combined across files. */
 	tools: {
 		allow: string[];
@@ -46,9 +50,16 @@ const KNOWN_KEYS: Record<string, readonly string[]> = {
 	git: ["user_name", "user_email"],
 	tools: ["allow", "ask", "deny"],
 	workspace: ["protect"],
+	image: ["packages"],
 	host_commands: [], // a table of commands, checked in mergeTomlIntoConfig
 };
 const HOST_COMMAND_KEYS = ["path", "subcommands", "timeout_seconds"];
+
+/**
+ * An [image] packages entry: an Alpine package name, from the image's own release, or
+ * with "@edge/main", "@edge/community" or "@edge/testing" for one only Alpine's edge has.
+ */
+export const IMAGE_PACKAGE_PATTERN = /^[a-z0-9][a-z0-9+._-]*(@edge\/(main|community|testing))?$/;
 
 function assertKnownKeys(table: TomlTable): void {
 	for (const [section, value] of Object.entries(table)) {
@@ -208,6 +219,19 @@ function mergeTomlIntoConfig(target: SandboxFileConfig, table: TomlTable): void 
 			if (list !== undefined) target.tools[key] = [...target.tools[key], ...list];
 		}
 	}
+
+	const image = expectTable(table.image, "image");
+	if (image) {
+		const packages = expectOptionalStringArray(image.packages, "image.packages");
+		for (const entry of packages ?? []) {
+			if (!IMAGE_PACKAGE_PATTERN.test(entry)) {
+				throw new Error(
+					`Invalid image.packages entry ${JSON.stringify(entry)}: use an Alpine package name, optionally with @edge/main, @edge/community or @edge/testing.`,
+				);
+			}
+		}
+		if (packages) target.image.packages = [...new Set([...target.image.packages, ...packages])];
+	}
 }
 
 /**
@@ -243,6 +267,7 @@ export function loadSandboxConfig(
 		workspace: { protect: [] },
 		hostCommands: {},
 		tools: { allow: [], ask: [], deny: [] },
+		image: { packages: [] },
 		loadedFiles: [],
 	};
 

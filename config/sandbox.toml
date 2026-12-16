@@ -14,6 +14,16 @@ image = "pi-sandbox:latest"
 # Rootfs: "readonly" (default; no qemu-img needed) or "cow".
 # rootfs = "readonly"
 
+[image]
+# Extra Alpine packages baked into the managed pi-sandbox:latest image (not into
+# a custom [vm] image). A plain name comes from the image's Alpine release (main,
+# community); "name@edge/main", "@edge/community" or "@edge/testing" is for one
+# only Alpine's edge has, best kept to self-contained binaries. Every name must
+# exist, or the build fails. Combined across files. A changed list rebuilds the
+# image at the next hourly check (or `pi-sandbox upgrade`). Example:
+# packages = ["shellcheck", "yamllint", "lefthook@edge/testing", "gitleaks@edge/testing"]
+packages = []
+
 [network]
 # HTTPS hosts added to the built-in default-deny allowlist (GitHub + package registries).
 extra_allowed_hosts = []
